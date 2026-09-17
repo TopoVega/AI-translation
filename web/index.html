@@ -521,6 +521,10 @@
         <label>模型名称</label>
         <input id="cfgModel" placeholder="本地服务留空即可">
       </div>
+      <div class="cfg-row">
+        <label>代理访问令牌（仅局域网 / 远程访问时需要）</label>
+        <input id="cfgProxyToken" type="password" placeholder="本机使用留空即可">
+      </div>
       <div class="cfg-tip">
         <b>已默认配置本地大模型</b>（http://127.0.0.1:8000/v1），无需手动填写即可转写。<br>
         如需切换，支持任意 OpenAI 兼容 <b>/v1/audio/transcriptions</b> 端点：<br>

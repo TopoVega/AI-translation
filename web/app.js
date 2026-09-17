@@ -339,7 +339,13 @@ function renderList(){
       <td><span class="row-act" onclick="event.stopPropagation();openMoveMenu(${d.id})">📁 移入</span><span class="row-act row-del" onclick="event.stopPropagation();deleteRecord(${d.id})">🗑 删除</span></td></tr>`;
   }).join("") : `<tr><td colspan="5" style="text-align:center;color:#9aa0a8;padding:60px 0;font-size:14px">${curFolderId!==null ? "此文件夹还没有记录<br><br><span style=\"font-size:13px\">点击左侧「导入文件」，视频将保存到此文件夹</span>" : "暂无听记记录<br><br><span style=\"font-size:13px\">点击左侧「导入文件」，上传音视频开始 AI 转写</span>"}</td></tr>`;
 }
-function hl(kw,text){ if(!kw) return text; return text.split(kw).join("<mark>"+kw+"</mark>"); }
+/* 高亮：先转义再插入 <mark>，避免 yt-dlp 标题 / 模型输出里带 HTML 时被执行 */
+function hl(kw,text){
+  const t = esc(text);
+  if(!kw) return t;
+  const k = esc(kw);
+  return t.split(k).join("<mark>"+k+"</mark>");
+}
 $("globalSearch").addEventListener("input", renderList);
 
 /* ============ 详情 ============ */
@@ -411,7 +417,7 @@ function renderTranscript(kw){
     const seg = it.seg, i = curTranscript.indexOf(seg);
     return `<div class="tx-block" id="tx-${i}" onclick="seekTo(${seg.t})">
       <span class="tx-time">${fmtShort(seg.t)}</span>
-      <span class="tx-text">${kw?hl(kw,seg.text):seg.text}</span>
+      <span class="tx-text">${hl(kw,seg.text)}</span>
     </div>`;
   }).join("");
 }
@@ -426,7 +432,7 @@ function buildGalleryHTML(){
     const brief = sents.slice(0,3).join(" ");
     return `<div class="gf-row">
       <div class="gf-img" onclick="seekTo(${f.t})" title="点击跳转"><img src="${f.src}"><span>${fmtShort(f.t)}</span></div>
-      <div class="gf-text"><b>${fmtShort(f.t)}</b>${brief || "（该时段无语音内容）"}</div>
+      <div class="gf-text"><b>${fmtShort(f.t)}</b>${esc(brief) || "（该时段无语音内容）"}</div>
     </div>`;
   }).join("");
   return `<div class="minutes-card">
@@ -445,13 +451,13 @@ function renderMinutes(){
     <div class="minutes-card">
       <h3>📋 智能纪要 <span style="font-size:11px;color:#28a745;background:#eef7ee;padding:2px 8px;border-radius:6px">真实转写 · 本地生成</span></h3>
       <div class="m-meta">
-        <span>主题<b>${curDoc.name}</b></span>
+        <span>主题<b>${esc(curDoc.name)}</b></span>
         <span>时长<b>${fmtShort(curTotal)}</b></span>
         <span>来源<b>导入${curDoc.isVideo?"视频":"音频"}</b></span>
       </div>
-      <div class="m-sec"><h4>💬 摘要</h4><p>${summary ? summary+"。" : "（内容过短，无摘要）"}</p></div>
+      <div class="m-sec"><h4>💬 摘要</h4><p>${summary ? esc(summary)+"。" : "（内容过短，无摘要）"}</p></div>
       <div class="m-sec"><h4>🗂️ 全文概览</h4><p>共 <b>${sents.length}</b> 个句子 · <b>${text.length}</b> 字 · <b>${curTranscript.length}</b> 段转写</p></div>
-      <div class="m-sec"><h4>🔑 关键词</h4><p style="line-height:2">${kws.length ? kws.map(k=>'<span style="display:inline-block;background:#e6f2ff;color:#0089ff;border-radius:6px;padding:2px 10px;margin:2px 4px 2px 0"># '+k+'</span>').join("") : "—"}</p></div>
+      <div class="m-sec"><h4>🔑 关键词</h4><p style="line-height:2">${kws.length ? kws.map(k=>'<span style="display:inline-block;background:#e6f2ff;color:#0089ff;border-radius:6px;padding:2px 10px;margin:2px 4px 2px 0"># '+esc(k)+'</span>').join("") : "—"}</p></div>
       <div class="m-sec"><p style="font-size:12px;color:#9aa0a8">💡 纪要由本地算法基于真实转写文本生成；接入 LLM 后可获得结构化纪要与更精准摘要</p></div>
     </div>
     ${buildGalleryHTML() || `<div class="minutes-card" style="background:linear-gradient(135deg,#f5f0ff,#eef5ff)">
@@ -734,7 +740,7 @@ function pollDownload(jobId){
     clearInterval(urlPollTimer);
     urlPollTimer = setInterval(async ()=>{
       try{
-        const r = await fetch("/api/download/status?job="+encodeURIComponent(jobId));
+        const r = await fetch(withToken("/api/download/status?job="+encodeURIComponent(jobId)));
         const s = await r.json();
         if(s.status==="probing"){ setDlProg("正在解析链接…", 3); }
         else if(s.status==="downloading"){
@@ -752,7 +758,7 @@ async function importFromUrl(url, browser){
   showDlProg("正在解析链接…");
   let jobId;
   try{
-    const r = await fetch("/api/download", { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ url, browser: browser || "" }) });
+    const r = await fetch("/api/download", { method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ url, browser: browser || "" }) });
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
     jobId = j.job;
@@ -764,7 +770,7 @@ async function importFromUrl(url, browser){
   setDlProg("下载完成，正在读取…", 100);
   let blob;
   try{
-    const fr = await fetch(s.file);
+    const fr = await fetch(withToken(s.file));
     if(!fr.ok) throw new Error("HTTP "+fr.status);
     blob = await fr.blob();
   }catch(e){ hideDlProg(); toast("读取视频失败："+e.message); return; }
@@ -873,6 +879,23 @@ function showNotConfigured(){
   toast("未配置转写接口，请点击右上角 ⚙ 配置");
 }
 
+/* ---------- 代理访问令牌（仅当服务端设置 AI_TINGJI_TOKEN 时需要） ---------- */
+function getProxyToken(){
+  try { return localStorage.getItem("proxyToken") || ""; } catch(e){ return ""; }
+}
+function apiHeaders(extra){
+  const h = Object.assign({}, extra || {});
+  const t = getProxyToken();
+  if(t) h["x-ai-tingji-token"] = t;
+  return h;
+}
+/* 媒体经 <video src>/<img src> 加载，无法带请求头，令牌只能走查询串 */
+function withToken(url){
+  const t = getProxyToken();
+  if(!t) return url;
+  return url + (url.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(t);
+}
+
 /* ---------- 转写接口配置 ---------- */
 function getCfg(){
   try {
@@ -886,6 +909,7 @@ function openSettings(){
   $("cfgBase").value = c.baseURL || "http://127.0.0.1:8000/v1";
   $("cfgKey").value = c.apiKey || "";
   $("cfgModel").value = c.model || "";
+  $("cfgProxyToken").value = getProxyToken();
   loadWatchConfig();
   refreshStoreUsage();
   $("maskSet").classList.remove("hidden");
@@ -910,6 +934,7 @@ async function purgeMedia(){
 function saveSettings(){
   const cfg = { baseURL:$("cfgBase").value.trim(), apiKey:$("cfgKey").value.trim(), model:$("cfgModel").value.trim() };
   localStorage.setItem("asrConfig", JSON.stringify(cfg));
+  try { localStorage.setItem("proxyToken", ($("cfgProxyToken").value || "").trim()); } catch(e){}
   refreshGear(); closeSettings();
   const isLocal = /127\.0\.0\.1|localhost/.test(cfg.baseURL);
   toast(cfg.baseURL
@@ -927,7 +952,7 @@ let watchState = { enabled:false, dir:"", defaultDir:"" };
 let watchTimer = null;
 async function loadWatchConfig(){
   try{
-    const r = await fetch("/api/watch/config"); const j = await r.json(); watchState = j;
+    const r = await fetch(withToken("/api/watch/config")); const j = await r.json(); watchState = j;
     const en = $("watchEnabled"), dir = $("watchDir");
     if(en) en.checked = !!j.enabled;
     if(dir){ dir.value = j.dir || ""; dir.placeholder = "默认：" + (j.defaultDir || "系统下载文件夹"); }
@@ -938,7 +963,7 @@ async function saveWatch(){
   const enabled = $("watchEnabled").checked;
   const dir = $("watchDir").value.trim();
   try{
-    const r = await fetch("/api/watch", { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ enabled, dir }) });
+    const r = await fetch("/api/watch", { method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ enabled, dir }) });
     const j = await r.json(); if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
     watchState = j;
     toast(j.enabled ? ("已开启自动导入，监听："+(j.dir||"")) : "已关闭自动导入");
@@ -949,7 +974,7 @@ function startWatchPolling(){ if(watchTimer) return; watchTimer = setInterval(po
 function stopWatchPolling(){ if(watchTimer){ clearInterval(watchTimer); watchTimer = null; } }
 async function pollWatch(){
   try{
-    const r = await fetch("/api/watch/pending"); const j = await r.json();
+    const r = await fetch(withToken("/api/watch/pending")); const j = await r.json();
     const items = j.items || [];
     for(const it of items){ await ingestFromServerUrl(it.name, it.url); }
     if(items.length) toast("检测到 " + items.length + " 个新下载视频，已自动导入转写");
@@ -957,7 +982,7 @@ async function pollWatch(){
 }
 async function ingestFromServerUrl(name, url){
   try{
-    const fr = await fetch(url); if(!fr.ok) throw new Error("HTTP "+fr.status);
+    const fr = await fetch(withToken(url)); if(!fr.ok) throw new Error("HTTP "+fr.status);
     const blob = await fr.blob();
     const ext = (name.match(/\.[^.]+$/) || [".mp4"])[0].toLowerCase();
     const isVideo = /\.(mp4|m4v|mov|mkv|webm|avi|flv|wmv)$/i.test(name);
@@ -1041,7 +1066,7 @@ function blobToBase64(blob){
 }
 async function callTranscribe(cfg, filename, mime, dataBase64){
   const r = await fetch("/api/transcribe", {
-    method:"POST", headers:{ "Content-Type":"application/json" },
+    method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }),
     body: JSON.stringify({ filename, mime, dataBase64, config:cfg })
   });
   const j = await r.json();
@@ -1059,68 +1084,116 @@ function abortTranscribe(){
   setProcStep("正在中止…", "已完成的段落会保留，可从中断处继续");
 }
 
+/* 浏览器本地处理（回退路径）：提取音轨 → 16kHz 单声道 → 分段转写 */
+async function localTranscribe(file, doc, cfg){
+  /* ---- 视频或超大文件：本地提取音轨 → 16kHz 单声道 → 分段转写 ---- */
+  if(doc.dur > 7200){ toast("视频超过 2 小时，浏览器内存可能不足，转写可能失败"); }
+  setProcStep("正在提取音轨…",
+    "在浏览器本地完成，仅上传压缩后的音频（不传视频画面）<br>解码音轨约需 20-40 秒（视视频时长），请耐心等待");
+  const audioBuf = await extractAudioBuffer(file);
+  const mono = await resampleTo16kMono(audioBuf);
+  const parts = Math.max(1, Math.ceil(mono.duration/SEG_SEC));
+  let textAll = "", segsAll = [], anySeg = false;
+  /* 断点续传：每段成功后立刻落盘，中断/失败后重跑会跳过已完成的分段 */
+  const cache = doc.segCache || (doc.segCache = {});
+  const applySeg = (j, offset)=>{
+    textAll += (j.text||"") + (j.text?"\n":"");
+    if(j.segments && j.segments.length){
+      anySeg = true;
+      j.segments.forEach(s=>{
+        if(!(s.text||"").trim()) return;
+        segsAll.push({ start:(s.start||0)+offset, end:(s.end||0)+offset, text:(s.text||"").trim() });
+      });
+    }
+  };
+  const doneCount = Object.keys(cache).length;
+  if(doneCount) setProcStep(`继续转写 · 已完成 ${doneCount}/${parts} 段…`, "已完成的分段将自动跳过，不会重复计费/耗时");
+  for(let i=0;i<parts;i++){
+    if(transcribeAbort) throw new Error("已中止");
+    if(cache[i]){ applySeg(cache[i], i*SEG_SEC); continue; }
+    setProcStep(`AI 转写中（真实）· 第 ${i+1}/${parts} 段…`,
+      `已压缩为 16kHz 单声道 WAV · 每段 ${SEG_SEC/60} 分钟<br>单段转写约需 15-30 秒，请勿关闭页面`);
+    const wav = audioBufferToWav(mono, i*SEG_SEC, (i+1)*SEG_SEC);
+    const b64 = await blobToBase64(wav);
+    let j = null, lastErr = null;
+    for(let a=1; a<=SEG_MAX_RETRY && !transcribeAbort; a++){
+      try { j = await callTranscribe(cfg, "part"+(i+1)+".wav", "audio/wav", b64); break; }
+      catch(e){
+        lastErr = e;
+        if(a < SEG_MAX_RETRY){
+          setProcStep(`第 ${i+1}/${parts} 段失败，${SEG_RETRY_WAIT/1000*a} 秒后重试（第 ${a} 次）…`,
+            `错误：${esc(e.message||"")}`);
+          await sleep(SEG_RETRY_WAIT * a);
+        }
+      }
+    }
+    if(!j){
+      if(transcribeAbort) throw new Error("已中止");
+      throw lastErr || new Error("转写失败");
+    }
+    cache[i] = { text:j.text||"", segments:j.segments||null };
+    saveDoc(doc);   /* 成功一段落一段，作为续传检查点 */
+    applySeg(j, i*SEG_SEC);
+  }
+  delete doc.segCache;   /* 全部完成，清掉检查点 */
+      delete doc.segCache;   /* 全部完成，清掉检查点 */
+      return { text:textAll.trim(), segments: anySeg ? segsAll : null };
+}
+
+/* ---------- 服务端转写任务（优先路径） ---------- */
+async function uploadForJob(file){
+  const r = await fetch("/api/upload", {
+    method: "POST",
+    headers: apiHeaders({ "Content-Type": "application/octet-stream", "x-filename": encodeURIComponent(file.name || "media.bin") }),
+    body: file,
+  });
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error || ("上传失败 HTTP " + r.status));
+  return j.key;
+}
+async function runServerJob(doc, file, cfg){
+  const key = await uploadForJob(file);
+  const r = await fetch("/api/jobs/transcribe", {
+    method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ media: key, config: cfg }),
+  });
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error || ("创建任务失败 HTTP " + r.status));
+  doc.jobId = j.job;
+  for(;;){
+    const st = await (await fetch(withToken("/api/jobs/status?job=" + encodeURIComponent(j.job)))).json();
+    if(st.status === "done") return st.result;
+    if(st.status === "error") throw new Error(st.error || "服务端转写失败");
+    setProcStep(st.stage || "服务端转写中…",
+      "服务端异步处理 · " + st.done + "/" + st.total + " 段<br>任务在服务端执行，切换页面或最小化不会中断");
+    if(transcribeAbort){
+      try { await fetch("/api/jobs/cancel", { method:"POST", headers: apiHeaders({"Content-Type":"application/json"}), body: JSON.stringify({ job: j.job }) }); } catch(e){}
+      throw new Error("已中止");
+    }
+    await sleep(1500);
+  }
+}
+
 async function runRealTranscribe(file, doc, cfg){
   const needExtract = doc.isVideo || file.size > 25*1048576;
   transcribeAbort = false;
   try {
     if(needExtract){
-      /* ---- 视频或超大文件：本地提取音轨 → 16kHz 单声道 → 分段转写 ---- */
-      if(doc.dur > 7200){ toast("视频超过 2 小时，浏览器内存可能不足，转写可能失败"); }
-      setProcStep("正在提取音轨…",
-        "在浏览器本地完成，仅上传压缩后的音频（不传视频画面）<br>解码音轨约需 20-40 秒（视视频时长），请耐心等待");
-      const audioBuf = await extractAudioBuffer(file);
-      const mono = await resampleTo16kMono(audioBuf);
-      const parts = Math.max(1, Math.ceil(mono.duration/SEG_SEC));
-      let textAll = "", segsAll = [], anySeg = false;
-      /* 断点续传：每段成功后立刻落盘，中断/失败后重跑会跳过已完成的分段 */
-      const cache = doc.segCache || (doc.segCache = {});
-      const applySeg = (j, offset)=>{
-        textAll += (j.text||"") + (j.text?"\n":"");
-        if(j.segments && j.segments.length){
-          anySeg = true;
-          j.segments.forEach(s=>{
-            if(!(s.text||"").trim()) return;
-            segsAll.push({ start:(s.start||0)+offset, end:(s.end||0)+offset, text:(s.text||"").trim() });
-          });
-        }
-      };
-      const doneCount = Object.keys(cache).length;
-      if(doneCount) setProcStep(`继续转写 · 已完成 ${doneCount}/${parts} 段…`, "已完成的分段将自动跳过，不会重复计费/耗时");
-      for(let i=0;i<parts;i++){
+      /* 优先交给服务端：浏览器里跑长循环，切后台会被冻结（手机上必挂） */
+      try {
+        setProcStep("正在提交到服务端…", "服务端异步转写 · 切换页面或最小化也不会中断");
+        doc.realResult = await runServerJob(doc, file, cfg);
+      } catch(e){
         if(transcribeAbort) throw new Error("已中止");
-        if(cache[i]){ applySeg(cache[i], i*SEG_SEC); continue; }
-        setProcStep(`AI 转写中（真实）· 第 ${i+1}/${parts} 段…`,
-          `已压缩为 16kHz 单声道 WAV · 每段 ${SEG_SEC/60} 分钟<br>单段转写约需 15-30 秒，请勿关闭页面`);
-        const wav = audioBufferToWav(mono, i*SEG_SEC, (i+1)*SEG_SEC);
-        const b64 = await blobToBase64(wav);
-        let j = null, lastErr = null;
-        for(let a=1; a<=SEG_MAX_RETRY && !transcribeAbort; a++){
-          try { j = await callTranscribe(cfg, "part"+(i+1)+".wav", "audio/wav", b64); break; }
-          catch(e){
-            lastErr = e;
-            if(a < SEG_MAX_RETRY){
-              setProcStep(`第 ${i+1}/${parts} 段失败，${SEG_RETRY_WAIT/1000*a} 秒后重试（第 ${a} 次）…`,
-                `错误：${(e.message||"").replace(/</g,"&lt;")}`);
-              await sleep(SEG_RETRY_WAIT * a);
-            }
-          }
-        }
-        if(!j){
-          if(transcribeAbort) throw new Error("已中止");
-          throw lastErr || new Error("转写失败");
-        }
-        cache[i] = { text:j.text||"", segments:j.segments||null };
-        saveDoc(doc);   /* 成功一段落一段，作为续传检查点 */
-        applySeg(j, i*SEG_SEC);
+        toast("服务端转写不可用（" + e.message + "），改用浏览器本地处理…");
+        doc.realResult = await localTranscribe(file, doc, cfg);
       }
-      delete doc.segCache;   /* 全部完成，清掉检查点 */
-      doc.realResult = { text:textAll.trim(), segments: anySeg ? segsAll : null };
     } else {
       /* ---- 小音频文件：直接上传原始文件 ---- */
       setProcStep("正在上传音频…", "通过本地代理转发，Key 不经过外部页面");
       const dataBase64 = await fileToBase64(file);
       setProcStep("AI 转写中（真实调用）…",
-        `模型：<b>${cfg.model||"whisper-1"}</b> · 端点：${cfg.baseURL}<br>时长越长转写越久，请勿关闭页面`);
+        `模型：<b>${esc(cfg.model||"whisper-1")}</b> · 端点：${esc(cfg.baseURL)}<br>时长越长转写越久，请勿关闭页面`);
       const j = await callTranscribe(cfg, file.name, file.type, dataBase64);
       doc.realResult = { text:j.text||"", segments:j.segments||null };
     }
@@ -1183,7 +1256,7 @@ function showTranscribeError(msg){
   stopProcTimer();
   $("pane-transcript").innerHTML = `<div style="text-align:center;color:#c0392b;padding:60px 0;font-size:14px;line-height:2">
     转写失败<br>
-    <span style="font-size:13px;color:#9aa0a8">${(msg||"未知错误").replace(/</g,"&lt;")}<br>请确认本地大模型服务已启动（双击 START.bat）后重试</span>
+    <span style="font-size:13px;color:#9aa0a8">${esc(msg||"未知错误")}<br>请确认本地大模型服务已启动（双击 START.bat）后重试</span>
     <div style="margin-top:16px"><button class="btn-record" style="height:36px;padding:0 22px;font-size:13px;width:auto" onclick="retryTranscribe()">重试转写${doneSegCount(curDoc)?"（跳过已完成段）":""}</button></div>
   </div>`;
   renderMinutes();

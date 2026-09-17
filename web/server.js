@@ -65,6 +65,24 @@ function isAllowedWatchDir(dir) {
    （DNS-rebinding / CSRF）：带 Origin 头且非本机来源的请求一律 403。 */
 const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 
+/* ---------- 可选访问令牌 ----------
+   默认关闭：仅监听回环 + 同源守卫已经足够。
+   需要局域网 / 远程访问（如手机端）时设置环境变量 AI_TINGJI_TOKEN，
+   客户端须在 x-ai-tingji-token 请求头、Authorization: Bearer 或 ?token= 中携带。
+   注意：开启令牌并不意味着可以直接改绑 0.0.0.0 暴露到公网，仍建议走内网穿透/组网。 */
+const AUTH_TOKEN = process.env.AI_TINGJI_TOKEN || "";
+function tokenFrom(req) {
+  const h = req.headers["x-ai-tingji-token"];
+  if (h) return String(h);
+  const a = req.headers.authorization || "";
+  if (/^Bearer\s+/i.test(a)) return a.replace(/^Bearer\s+/i, "").trim();
+  try { return new URL(req.url, "http://localhost").searchParams.get("token") || ""; } catch (e) { return ""; }
+}
+function authorized(req) {
+  if (!AUTH_TOKEN) return true;
+  return tokenFrom(req) === AUTH_TOKEN;
+}
+
 /* ---------- 媒体登记表：不透明 key -> 绝对路径（下载文件 与 监听目录文件统一走 /media/<key>） ---------- */
 const MEDIA = {};
 let MEDIA_SEQ = 0;
@@ -315,11 +333,123 @@ function extractUrl(t) {
   return m ? m[0] : "";
 }
 
+/* ---------- 服务端转写任务队列 ----------
+   浏览器里做「提取音轨 → 分段 → 逐段调用」，页面一切到后台就会被冻结，手机上直接中断。
+   这里把整条链路搬到服务端：前端只负责上传与轮询，切页面、最小化、息屏都不影响。 */
+const TRANSCRIBE_JOBS = {};
+function newTranscribeJob() {
+  const id = "tr_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  TRANSCRIBE_JOBS[id] = {
+    id, status: "queued", stage: "排队中", percent: 0,
+    done: 0, total: 0, result: null, error: null, cancel: false, startedAt: Date.now(),
+  };
+  const keys = Object.keys(TRANSCRIBE_JOBS);
+  if (keys.length > 20) { for (const k of keys.slice(0, keys.length - 20)) delete TRANSCRIBE_JOBS[k]; }
+  return TRANSCRIBE_JOBS[id];
+}
+function ffmpegBin() { return path.join(getToolsDir(), IS_WIN ? "ffmpeg.exe" : "ffmpeg"); }
+function ffprobeBin() { return path.join(getToolsDir(), IS_WIN ? "ffprobe.exe" : "ffprobe"); }
+function toolsReady() { return fs.existsSync(ffmpegBin()) && fs.existsSync(ffprobeBin()); }
+function resolveMedia(m) {
+  if (!m) return null;
+  if (MEDIA[m]) return MEDIA[m];
+  let k = String(m);
+  if (k.startsWith("/media/")) k = k.slice("/media/".length).split("?")[0];
+  try { k = decodeURIComponent(k); } catch (e) {}
+  return MEDIA[k] || null;
+}
+function runBin(bin, args) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(bin, args, { windowsHide: true });
+    let out = "", err = "";
+    p.stdout.on("data", d => { out += d.toString("utf8"); });
+    p.stderr.on("data", d => { err += d.toString("utf8"); });
+    p.on("error", e => reject(new Error("无法启动 " + path.basename(bin) + "：" + e.message)));
+    p.on("close", code => code === 0
+      ? resolve(out)
+      : reject(new Error(path.basename(bin) + " 失败：" + ((err.split(/\r?\n/).filter(Boolean).slice(-1)[0]) || code))));
+  });
+}
+const JOB_SEG_SEC = 180;   /* 与前端保持一致的 3 分钟分段 */
+async function probeDuration(file) {
+  const out = await runBin(ffprobeBin(), ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file]);
+  const d = parseFloat(String(out).trim());
+  return isFinite(d) && d > 0 ? d : 0;
+}
+async function transcribeWav(cfg, wavPath) {
+  const buf = fs.readFileSync(wavPath);
+  const fd = new FormData();
+  fd.append("file", new Blob([buf], { type: "audio/wav" }), path.basename(wavPath));
+  fd.append("model", cfg.model || "whisper-1");
+  fd.append("response_format", "verbose_json");
+  if (cfg.language) fd.append("language", cfg.language);
+  const headers = {};
+  if (cfg.apiKey) headers.Authorization = "Bearer " + cfg.apiKey;
+  const r = await fetch(cfg.baseURL + "/audio/transcriptions", {
+    method: "POST", headers, body: fd, signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
+  });
+  const text = await r.text();
+  let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
+  if (!r.ok) throw new Error(json.error?.message || json.message || json.raw || ("HTTP " + r.status));
+  return json;
+}
+async function runTranscribeJob(job, inputFile, cfg) {
+  ensureDLDir();
+  const tmpDir = fs.mkdtempSync(path.join(DL_DIR, "job_"));
+  try {
+    job.status = "running"; job.stage = "提取音轨…"; job.percent = 2;
+    const full = path.join(tmpDir, "full.wav");
+    await runBin(ffmpegBin(), ["-y", "-i", inputFile, "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", full]);
+    const dur = await probeDuration(full);
+    if (!dur) throw new Error("无法获取音频时长（文件可能没有音轨）");
+    const total = Math.max(1, Math.ceil(dur / JOB_SEG_SEC));
+    job.total = total;
+    let textAll = "", segsAll = [], anySeg = false;
+    for (let i = 0; i < total; i++) {
+      if (job.cancel) throw new Error("已中止");
+      job.stage = `AI 转写中 · 第 ${i + 1}/${total} 段…`;
+      const seg = path.join(tmpDir, `seg${i + 1}.wav`);
+      await runBin(ffmpegBin(), ["-y", "-i", full, "-ss", String(i * JOB_SEG_SEC), "-t", String(JOB_SEG_SEC), "-f", "wav", seg]);
+      let j = null, lastErr = null;
+      for (let a = 1; a <= 3; a++) {
+        if (job.cancel) throw new Error("已中止");
+        try { j = await transcribeWav(cfg, seg); break; }
+        catch (e) {
+          lastErr = e;
+          if (a < 3) { job.stage = `第 ${i + 1}/${total} 段失败，重试 ${a}/3…`; await new Promise(r => setTimeout(r, 3000 * a)); }
+        }
+      }
+      if (!j) throw lastErr || new Error("转写失败");
+      textAll += (j.text || "") + (j.text ? "\n" : "");
+      if (j.segments && j.segments.length) {
+        anySeg = true;
+        for (const s of j.segments) {
+          if (!(s.text || "").trim()) continue;
+          segsAll.push({ start: (s.start || 0) + i * JOB_SEG_SEC, end: (s.end || 0) + i * JOB_SEG_SEC, text: (s.text || "").trim() });
+        }
+      }
+      job.done = i + 1;
+      job.percent = Math.round((i + 1) / total * 100);
+    }
+    job.result = { text: textAll.trim(), segments: anySeg ? segsAll : null };
+    job.status = "done"; job.percent = 100; job.stage = "完成";
+    console.log(`[job ${job.id}] 完成 ${total} 段，${(job.result.text || "").length} 字符`);
+  } catch (e) {
+    job.status = "error"; job.error = e.message; job.stage = "失败";
+    console.log(`[job ${job.id}] 失败：${e.message}`);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   /* 同源守卫：所有请求（含静态文件）统一在此拦截跨站来源 */
   res.__origin = req.headers.origin || "";
   if (res.__origin && !LOCAL_ORIGIN.test(res.__origin)) {
     return sendJSON(res, 403, { error: "跨站请求已被拒绝：本服务仅允许本机访问" });
+  }
+  if (!authorized(req)) {
+    return sendJSON(res, 401, { error: "需要访问令牌" });
   }
   if (req.method === "OPTIONS") return sendJSON(res, 200, { ok: true });
 
@@ -475,6 +605,76 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       return sendJSON(res, 502, { error: "代理请求失败：" + e.message });
     }
+  }
+
+  /* ---------- 上传原文件（二进制流式落盘，绕开 base64 与 JSON 请求体限制） ---------- */
+  if (req.method === "POST" && req.url === "/api/upload") {
+    ensureDLDir();
+    const rawName = String(req.headers["x-filename"] || "upload.bin");
+    let name; try { name = decodeURIComponent(rawName); } catch (e) { name = rawName; }
+    const safe = path.basename(name).replace(/[^\w.\-]+/g, "_").slice(0, 120) || "upload.bin";
+    const dest = path.join(DL_DIR, "up_" + Date.now().toString(36) + "_" + safe);
+    const limit = (Number(process.env.AI_TINGJI_MAX_UPLOAD_MB) || 4096) * 1048576;
+    try {
+      await new Promise((resolve, reject) => {
+        const ws = fs.createWriteStream(dest);
+        let size = 0, settled = false;
+        const fail = (e) => { if (settled) return; settled = true; try { ws.destroy(); } catch (_) {} reject(e); };
+        req.on("data", (c) => {
+          size += c.length;
+          if (size > limit) return fail(new Error(`文件超过 ${Math.round(limit / 1048576)}MB 上限`));
+        });
+        req.on("error", fail);
+        req.on("aborted", () => fail(new Error("上传中断")));
+        ws.on("error", fail);
+        ws.on("finish", () => { if (!settled) { settled = true; resolve(); } });
+        req.pipe(ws);
+      });
+      return sendJSON(res, 200, { key: registerMedia(dest), name: safe, size: fs.statSync(dest).size });
+    } catch (e) {
+      try { fs.unlinkSync(dest); } catch (_) {}
+      return sendJSON(res, 400, { error: "上传失败：" + e.message });
+    }
+  }
+
+  /* ---------- 服务端转写任务 ---------- */
+  if (req.method === "POST" && req.url === "/api/jobs/transcribe") {
+    try {
+      const raw = await readBody(req, 2);
+      const { media, config } = JSON.parse(raw.toString("utf8"));
+      const cfg = config || {};
+      const baseURL = (cfg.baseURL || "").replace(/\/+$/, "");
+      if (!baseURL) return sendJSON(res, 400, { error: "缺少 baseURL" });
+      if (!/^https?:\/\/[^\s]+$/i.test(baseURL)) return sendJSON(res, 400, { error: "接口地址必须是 http(s)" });
+      const file = resolveMedia(media);
+      if (!file || !fs.existsSync(file)) return sendJSON(res, 404, { error: "媒体不存在或已过期，请重新导入" });
+      if (!toolsReady()) return sendJSON(res, 500, { error: "未找到 tools/ 下的 ffmpeg 与 ffprobe，无法在服务端处理" });
+      const job = newTranscribeJob();
+      sendJSON(res, 200, { job: job.id });
+      runTranscribeJob(job, file, cfg);   /* 后台执行，前端轮询状态 */
+    } catch (e) {
+      return sendJSON(res, 500, { error: "创建任务失败：" + e.message });
+    }
+    return;
+  }
+  if (req.method === "POST" && req.url === "/api/jobs/cancel") {
+    try {
+      const raw = await readBody(req, 2);
+      const { job: id } = JSON.parse(raw.toString("utf8"));
+      const job = TRANSCRIBE_JOBS[id];
+      if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
+      job.cancel = true;
+      return sendJSON(res, 200, { ok: true });
+    } catch (e) { return sendJSON(res, 500, { error: "取消失败：" + e.message }); }
+  }
+  if (req.method === "GET" && req.url.startsWith("/api/jobs/status")) {
+    const q = new URL(req.url, "http://localhost").searchParams;
+    const job = TRANSCRIBE_JOBS[q.get("job")];
+    if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
+    return sendJSON(res, 200, {
+      status: job.status, stage: job.stage, percent: job.percent,
+      done: job.done, total: job.total, result: job.result, error: job.error,
+    });
   }
 
   /* ---------- 静态文件 ---------- */
