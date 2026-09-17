@@ -27,15 +27,27 @@ app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-gpu');
 app.commandLine.appendSwitch('disable-gpu-compositing');
 
-/* 项目根目录：开发时是 electron 的上级；打包后从 exe 位置向上查找含 .venv 的目录 */
+/* 项目根目录：
+   · 开发时是 electron 的上级；
+   · 打包后 extrasResources 把 tools/ model/ .venv 放在 process.resourcesPath 下，
+     因此直接以它为根（此前从 exe 位置向上找 .venv，导致产物只能在源码目录旁边跑）。 */
 function getRoot() {
   if (!app.isPackaged) return path.join(__dirname, '..');
-  let dir = path.dirname(process.execPath);
-  for (let i = 0; i < 4; i++) {
-    if (fs.existsSync(path.join(dir, '.venv', 'Scripts', 'python.exe'))) return dir;
+  let dir = process.resourcesPath;
+  for (let i = 0; i < 3; i++) {
+    try { if (fs.existsSync(path.join(dir, '.venv', 'Scripts', 'python.exe'))) return dir; } catch (e) {}
     dir = path.dirname(dir);
   }
-  return path.dirname(process.execPath);
+  return process.resourcesPath;
+}
+
+/* Python 解释器：优先内置 venv，其次 AI_TINGJI_PYTHON，最后退回系统 python */
+function getPython() {
+  if (process.env.AI_TINGJI_PYTHON) return process.env.AI_TINGJI_PYTHON;
+  const root = getRoot();
+  const cands = [path.join(root, '.venv', 'Scripts', 'python.exe'), path.join(root, '.venv', 'bin', 'python')];
+  for (const c of cands) { try { if (fs.existsSync(c)) return c; } catch (e) {} }
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 /* 按端口杀掉旧进程（Windows） */
@@ -57,19 +69,36 @@ function killPort(port) {
 /* 启动 MOSS 模型服务（Python，隐藏窗口） */
 function startMoss() {
   const root = getRoot();
-  const python = path.join(root, '.venv', 'Scripts', 'python.exe');
-  mossProc = spawn(python, [path.join('model', 'moss_api_server.py'), '--port', String(PORT_MOSS)], {
+  const python = getPython();
+  const script = path.join(root, 'model', 'moss_api_server.py');
+  if (!fs.existsSync(script)) {
+    console.error('[x] 未找到模型服务脚本：' + script + '（打包时 model/ 未正确附带？）');
+    return;
+  }
+  const env = Object.assign({}, process.env);
+  /* 让 `import moss_transcribe_diarize` 在打包后也能命中（不依赖 pip 可编辑安装的绝对路径） */
+  const srcDir = path.join(root, 'model', 'MOSS-Transcribe-Diarize');
+  if (fs.existsSync(srcDir)) {
+    env.PYTHONPATH = [srcDir, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+  }
+  mossProc = spawn(python, [script, '--port', String(PORT_MOSS)], {
     cwd: root,
     windowsHide: true,
-    stdio: 'ignore'
+    stdio: 'ignore',
+    env
   });
   mossProc.on('exit', () => { mossProc = null; });
+  mossProc.on('error', (e) => {
+    console.error('[x] 模型服务启动失败：' + e.message + '。可设置 AI_TINGJI_PYTHON 指定可用的 Python 解释器。');
+  });
 }
 
-/* 启动网页代理（直接在 Electron 主进程内运行 server.js，监听 3210） */
+/* 启动网页代理（直接在 Electron 主进程内运行 server.js，监听 3210）
+   开发与打包都走 __dirname/../web —— 打包后 __dirname 在 app.asar/electron 内 */
 function startProxy() {
-  const root = getRoot();
-  try { serverRef = require(path.join(root, 'web', 'server.js')); } catch (e) { console.error('代理启动失败', e); }
+  try {
+    serverRef = require(path.join(__dirname, '..', 'web', 'server.js'));
+  } catch (e) { console.error('代理启动失败', e); }
 }
 
 /* ============ 抖音应用内一键下载（真实浏览器抓取，不依赖第三方插件） ============ */

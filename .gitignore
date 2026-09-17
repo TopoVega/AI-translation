@@ -9,6 +9,8 @@ node_modules/
 
 # ---------- 构建产物 ----------
 dist/
+dist.bak.*/
+electron-builder.generated.json
 
 # ---------- 模型权重（1.8GB，需单独下载） ----------
 model/moss-model/

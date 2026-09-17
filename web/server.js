@@ -107,10 +107,24 @@ function cookieArgs() {
 }
 
 /* ---------- 下载目录监听：自动接入浏览器下载插件（如"抖音下载大师"）产出的视频 ---------- */
-const WATCH_FILE = path.join(__dirname, "watch.json");
+/* 状态文件位置：打包后代码位于只读的 app.asar 内，必须落到用户可写目录，否则写入静默失败 */
+const WATCH_FILE = (function () {
+  if (process.env.AI_TINGJI_WATCH_FILE) return process.env.AI_TINGJI_WATCH_FILE;
+  if (process.resourcesPath && __dirname.includes("app.asar")) {
+    let base;
+    if (process.platform === "win32") base = process.env.APPDATA || os.tmpdir();
+    else if (process.platform === "darwin") base = path.join(os.homedir(), "Library", "Application Support");
+    else base = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+    return path.join(base, "ai-translation", "watch.json");
+  }
+  return path.join(__dirname, "watch.json");
+})();
 let WATCH = { enabled: false, dir: "", since: 0, ingested: [] };
 try { if (fs.existsSync(WATCH_FILE)) WATCH = Object.assign(WATCH, JSON.parse(fs.readFileSync(WATCH_FILE, "utf8"))); } catch (e) {}
-function saveWatchConfig() { try { fs.writeFileSync(WATCH_FILE, JSON.stringify(WATCH, null, 2)); } catch (e) {} }
+function saveWatchConfig() {
+  try { fs.mkdirSync(path.dirname(WATCH_FILE), { recursive: true }); } catch (e) {}
+  try { fs.writeFileSync(WATCH_FILE, JSON.stringify(WATCH, null, 2)); } catch (e) {}
+}
 function defaultDownloadDir() { return path.join(os.homedir(), "Downloads"); }
 const WATCH_EXT = new Set(["mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "m4a", "mp3", "wav", "aac", "flac", "ogg"]);
 const INGESTED = new Set(Array.isArray(WATCH.ingested) ? WATCH.ingested : []);   // 已导入标记（持久化，避免重启重复导入）

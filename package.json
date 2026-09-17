@@ -7,19 +7,34 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win"
+    "dist": "chcp 65001 >nul && node scripts/build.js",
+    "dist:full": "chcp 65001 >nul && node scripts/build.js --bundle-venv",
+    "lint": "eslint web/app.js web/server.js web/sw.js web/gen-icons.js electron"
   },
   "devDependencies": {
     "electron": "^31.7.7",
-    "electron-builder": "^24.13.3"
+    "electron-builder": "^24.13.3",
+    "eslint": "^8.57.1"
   },
   "build": {
     "appId": "com.local.ai-translation",
     "productName": "AI听记",
-    "directories": { "output": "dist" },
-    "files": ["electron/**/*", "web/**/*"],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "web/**/*"
+    ],
     "win": {
-      "target": [{ "target": "dir", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "icon": "electron/icon.ico",
       "signAndEditExecutable": false
     }
