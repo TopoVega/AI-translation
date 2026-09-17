@@ -335,6 +335,16 @@ function scrubToEnd(wc){
       });
     })()`, true).catch(() => false);
 }
+/* 探测播放器已缓冲的比例（0~1）：1 表示整条视频都已进缓冲，录到的分段才是完整的 */
+function bufferedRatio(wc){
+  return wc.executeJavaScript(`(function(){
+      var v=document.querySelector('video');
+      if(!v||!v.duration||!isFinite(v.duration)||!v.buffered||!v.buffered.length) return 0;
+      var last=0;
+      for(var i=0;i<v.buffered.length;i++){ try{ last=Math.max(last,v.buffered.end(i)); }catch(e){} }
+      return Math.min(1, last/v.duration);
+    })()`, true).catch(() => 0);
+}
 function findManifest(wcId){
   const hit = (s) => /mpegurl|dash\+xml|\.m3u8(\?|$)|\.mpd(\?|$)/i.test((s.url || '') + ' ' + (s.mime || ''));
   const fromSniff = SNIFFED.filter(s => s.wcId === wcId && hit(s));
@@ -446,48 +456,88 @@ async function captureMedia(wc){
   const baseName = ((playing.title || '在线视频').replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim() || '在线视频').slice(0, 80);
   if (!best) throw new Error('没抓到可下载的视频流（请先播放一下）');
   const dest = path.join(serverRef.DL_DIR, 'cap_' + Date.now().toString(36) + '.mp4');
-  const captured = CAPTURED[wcId] || [];
   const manifest = findManifest(wcId);
   const looksHls = /mpegurl|\.m3u8(\?|$)/i.test(best.url + ' ' + best.mime);
+
+  /* 关键：只有「录制已缓冲分片」这条路依赖播放器缓冲进度。
+     没有清单可整轨下载时，先把播放器拖到结尾逼它缓冲完整条视频，
+     否则用户没播完就点导入，拿到的就是残片（且此前不会有任何提示）。 */
+  let bufRatio = 0;
+  if (!manifest) {
+    sendStatus('正在缓冲完整视频…', 20);
+    try { await scrubToEnd(wc); } catch (e) {}
+    bufRatio = Number(await bufferedRatio(wc)) || 0;
+    clog('BUFFER ratio=' + bufRatio.toFixed(3));
+  }
+
+  const captured = CAPTURED[wcId] || [];
   const summary = {};
   captured.forEach(c => { const k = (c.mime || 'nomime'); summary[k] = (summary[k] || 0) + 1; });
   clog('IMPORT page=' + pageUrl + ' captured=' + captured.length + ' manifest=' + (manifest || 'NONE') + ' best=' + (best && best.url) + ' mimes=' + JSON.stringify(summary));
-  let ok = false, lastErr = '';
+
+  const expectedBytes = best.size || 0;   // 嗅探到的 content-length，0 表示未知
+  let ok = false, complete = false, lastErr = '';
+
   if (manifest) {
     sendStatus('抓到播放清单，正在下载全部分段…', 30);
     clog('PATH=manifest url=' + manifest);
     try {
       const cookie = await cookiesHeader(part, manifest);
       await ffmpegDownload(manifest, pageUrl, cookie, dest);
-      ok = fs.existsSync(dest) && fs.statSync(dest).size > 1024;
+      if (fs.existsSync(dest) && fs.statSync(dest).size > 1024) { ok = true; complete = true; }
     } catch (e) { lastErr = '清单：' + e.message; clog('manifest ERR ' + e.message); }
   }
   if (!ok && captured.length) {
     sendStatus('用已录分段合成…', 55);
     clog('PATH=captured-mux n=' + captured.length);
-    try { await muxCaptured(captured, dest); ok = fs.existsSync(dest) && fs.statSync(dest).size > 1024; }
-    catch (e) { lastErr += (lastErr ? '\n' : '') + '合成：' + e.message; clog('mux ERR ' + e.message); }
+    try {
+      await muxCaptured(captured, dest);
+      if (fs.existsSync(dest) && fs.statSync(dest).size > 1024) {
+        ok = true;
+        const got = fs.statSync(dest).size;
+        /* 两个信号判定完整性：实际字节数 vs 已知总长度；以及播放器缓冲比例 */
+        const sizeOk = !(expectedBytes > 0 && got < expectedBytes * 0.95);
+        const bufOk = bufRatio > 0 ? bufRatio >= 0.98 : true;   // 探测不到时视为未知，不据此判残
+        complete = sizeOk && bufOk;
+        clog((complete ? 'FULL ' : 'PARTIAL ') + 'mux got=' + got + ' expected=' + expectedBytes + ' bufRatio=' + bufRatio.toFixed(2));
+      }
+    } catch (e) { lastErr += (lastErr ? '\n' : '') + '合成：' + e.message; clog('mux ERR ' + e.message); }
   }
-  if (!ok) {
-    sendStatus('直链下载…', 70);
+  if (!complete) {
+    /* 残缺（或干脆没拿到）：最后再试一次整轨 / 直链下载，成功则用完整文件替换 */
+    sendStatus('尝试整轨下载完整文件…', 70);
     clog('PATH=direct best=' + (best && best.url));
     try {
       if (looksHls) { const cookie = await cookiesHeader(part, best.url); await ffmpegDownload(best.url, pageUrl, cookie, dest); }
       else await downloadViaBrowser(wc, part, best.url, dest, pageUrl);
-      ok = fs.existsSync(dest) && fs.statSync(dest).size > 1024;
+      if (fs.existsSync(dest) && fs.statSync(dest).size > 1024) {
+        ok = true; complete = true;
+        clog('FULL direct size=' + fs.statSync(dest).size);
+      }
     } catch (e) { lastErr += (lastErr ? '\n' : '') + '下载：' + e.message; clog('direct ERR ' + e.message); }
   }
   if (!ok) throw new Error(lastErr || '截获失败');
-  clog('OK dest=' + dest + ' size=' + fs.statSync(dest).size);
-  return { dest, baseName };
+  const gotBytes = fs.statSync(dest).size;
+  clog('OK dest=' + dest + ' size=' + gotBytes + ' complete=' + complete);
+  return { dest, baseName, complete, gotBytes, expectedBytes };
 }
 async function importCurrentPageMedia(){
   if (!browserWin || browserWin.isDestroyed() || !win || win.isDestroyed()) return;
   win.show(); win.focus();
   try {
-    const { dest, baseName } = await captureMedia(browserWin.webContents);
-    sendStatus('截获完成，开始导入转写', 100);
-    win.webContents.send('import-media', { url: '/media/' + serverRef.registerMedia(dest), name: baseName + '.mp4' });
+    const r = await captureMedia(browserWin.webContents);
+    sendStatus(r.complete ? '截获完成，开始导入转写' : '只截获到部分内容，开始导入转写', 100);
+    win.webContents.send('import-media', { url: '/media/' + serverRef.registerMedia(r.dest), name: r.baseName + '.mp4' });
+    if (!r.complete) {
+      /* 明确告知用户这是残片，避免拿到截断视频却当成完整结果去转写 */
+      dialog.showMessageBox(win, {
+        type: 'warning',
+        message: '视频可能不完整',
+        detail: '只捕获到已缓冲的部分（约 ' + Math.round((r.gotBytes || 0) / 1048576) + ' MB' +
+                (r.expectedBytes ? '，完整约 ' + Math.round(r.expectedBytes / 1048576) + ' MB' : '') +
+                '）。\n\n建议：在内置浏览器里把视频完整播放一遍后再导入。',
+      });
+    }
   } catch (e) {
     sendStatus('截获失败', 0);
     dialog.showMessageBox(browserWin, { type: 'warning', message: '截流下载失败', detail: String(e.message || e) + '\n请确认视频已播放，或换一个视频再试。' });
@@ -555,9 +605,15 @@ function maybeAutoCapture(wc){
       (async () => {
         try {
           sendStatus('正在后台截获视频…', 10);
-          const { dest, baseName } = await captureMedia(wc);
-          sendStatus('截获完成', 100);
-          if (win && !win.isDestroyed()) win.webContents.send('capture-ready', { url: '/media/' + serverRef.registerMedia(dest), name: baseName + '.mp4' });
+          const r = await captureMedia(wc);
+          sendStatus(r.complete ? '截获完成' : '截获到部分内容', 100);
+          if (win && !win.isDestroyed()) win.webContents.send('capture-ready', {
+            url: '/media/' + serverRef.registerMedia(r.dest),
+            name: r.baseName + '.mp4',
+            complete: !!r.complete,
+            gotBytes: r.gotBytes || 0,
+            expectedBytes: r.expectedBytes || 0,
+          });
         } catch (e) { sendStatus('截获失败', 0); clog('auto ERR ' + e.message); }
       })();
     });

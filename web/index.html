@@ -1231,7 +1231,11 @@ if (window.api && window.api.onCaptureReady) {
   try { window.api.onCaptureReady((d) => {
     if (!d || !d.url) return;
     pendingCapture = d;
-    $("capTitle").textContent = "《" + (d.name || "在线视频") + "》已截获完成，是否开始转写？";
+    const partial = (d.complete === false);
+    $("capTitle").textContent = partial
+      ? ("《" + (d.name || "在线视频") + "》只截获到部分内容（约 " + Math.round((d.gotBytes||0)/1048576) + " MB" +
+         (d.expectedBytes ? " / 完整约 " + Math.round(d.expectedBytes/1048576) + " MB" : "") + "），仍要开始转写吗？")
+      : ("《" + (d.name || "在线视频") + "》已截获完成，是否开始转写？");
     $("maskCapture").classList.remove("hidden");
   }); } catch(e){}
 }

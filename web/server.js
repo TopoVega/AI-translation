@@ -16,7 +16,11 @@ const path = require("path");
 const { spawn } = require("child_process");
 
 const PORT = process.env.PORT || 3210;
+/* 只监听回环地址：禁止局域网 / 公网直连本服务（此前默认绑定 0.0.0.0，属于配置失误） */
+const HOST = process.env.HOST || "127.0.0.1";
 const ROOT = __dirname;
+/* 转写上游超时：长音频单段可达数分钟，默认给足 20 分钟（可用 ASR_TIMEOUT_MS 覆盖） */
+const TRANSCRIBE_TIMEOUT_MS = Number(process.env.ASR_TIMEOUT_MS) || 20 * 60 * 1000;
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -34,6 +38,32 @@ const DL_DIR = path.join(os.tmpdir(), "ai-translation-downloads");
 function ensureDLDir() {
   try { fs.mkdirSync(DL_DIR, { recursive: true }); } catch (e) {}
 }
+
+/* ---------- 监听目录白名单 ----------
+   /api/watch 可以指定任意目录，配合 /api/watch/pending + /media/<key> 会把该目录下的媒体文件
+   登记并提供下载 —— 若无限制，等于给外部开了一个「任意目录读文件」的口子。
+   这里把可选目录收敛到：家目录子树 + 本应用的下载缓存目录（可用环境变量额外放开）。 */
+function isAllowedWatchDir(dir) {
+  if (!dir || String(dir).indexOf("\0") >= 0) return false;
+  let p;
+  try { p = path.resolve(String(dir)); } catch (e) { return false; }
+  const roots = [os.homedir(), DL_DIR];
+  if (process.env.AI_TINGJI_WATCH_ALLOW) {
+    for (const r of String(process.env.AI_TINGJI_WATCH_ALLOW).split(path.delimiter)) {
+      if (r) roots.push(r);
+    }
+  }
+  return roots.some((r) => {
+    let rr;
+    try { rr = path.resolve(r); } catch (e) { return false; }
+    return p === rr || p.startsWith(rr + path.sep);
+  });
+}
+
+/* ---------- 同源守卫 ----------
+   服务本身无任何鉴权，因此除「只监听回环」外，还要挡住来自任意网站的跨站请求
+   （DNS-rebinding / CSRF）：带 Origin 头且非本机来源的请求一律 403。 */
+const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 
 /* ---------- 媒体登记表：不透明 key -> 绝对路径（下载文件 与 监听目录文件统一走 /media/<key>） ---------- */
 const MEDIA = {};
@@ -126,12 +156,17 @@ function newJob() {
 
 function sendJSON(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, {
+  const headers = {
     "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "*",
     "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-  });
+  };
+  /* 仅对本机来源回显 Origin；不再使用通配 "*"，避免任意站点读取响应 */
+  if (res.__origin && LOCAL_ORIGIN.test(res.__origin)) {
+    headers["Access-Control-Allow-Origin"] = res.__origin;
+    headers["Vary"] = "Origin";
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -267,6 +302,11 @@ function extractUrl(t) {
 }
 
 const server = http.createServer(async (req, res) => {
+  /* 同源守卫：所有请求（含静态文件）统一在此拦截跨站来源 */
+  res.__origin = req.headers.origin || "";
+  if (res.__origin && !LOCAL_ORIGIN.test(res.__origin)) {
+    return sendJSON(res, 403, { error: "跨站请求已被拒绝：本服务仅允许本机访问" });
+  }
   if (req.method === "OPTIONS") return sendJSON(res, 200, { ok: true });
 
   /* ---------- 发起下载 ---------- */
@@ -343,6 +383,13 @@ const server = http.createServer(async (req, res) => {
       const enabled = !!body.enabled;
       let dir = (body.dir || "").trim();
       if (enabled && !dir) dir = defaultDownloadDir();
+      /* 目录白名单：拒绝家目录 / 下载缓存目录之外的路径，防止任意目录穿越读取 */
+      if (enabled && !isAllowedWatchDir(dir)) {
+        return sendJSON(res, 400, {
+          error: "该目录不允许监听（仅允许家目录下的子目录，如 Downloads）。" +
+                 "如确需放开，请设置环境变量 AI_TINGJI_WATCH_ALLOW 指向允许的父目录后重启服务。",
+        });
+      }
       const dirChanged = dir !== WATCH.dir;
       const wasEnabled = WATCH.enabled;
       WATCH.enabled = enabled;
@@ -375,6 +422,10 @@ const server = http.createServer(async (req, res) => {
       if (!baseURL) {
         return sendJSON(res, 400, { error: "缺少 baseURL，请先在页面右上角「设置」中配置接口地址" });
       }
+      /* baseURL 由前端传入，服务端会照直发起请求 —— 这里限定协议，挡掉 file:// 等非 http 方案 */
+      if (!/^https?:\/\/[^\s]+$/i.test(baseURL)) {
+        return sendJSON(res, 400, { error: "接口地址必须是 http:// 或 https:// 开头的合法地址" });
+      }
       if (!dataBase64) {
         return sendJSON(res, 400, { error: "缺少音频数据" });
       }
@@ -394,6 +445,7 @@ const server = http.createServer(async (req, res) => {
         method: "POST",
         headers,
         body: fd,
+        signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
       });
 
       const text = await r.text();
@@ -429,10 +481,10 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, HOST, () => {
   console.log("");
   console.log("  AI听记原型（真转写版）已启动");
-  console.log("  ➜  http://localhost:" + PORT);
+  console.log("  ➜  http://" + HOST + ":" + PORT + "（仅本机可访问）");
   console.log("  工具目录：" + getToolsDir());
   console.log("  下载目录：" + DL_DIR);
   console.log("");
