@@ -1,0 +1,644 @@
+const { app, BrowserWindow, Menu, session, net, ipcMain, clipboard, dialog } = require('electron');
+const { spawn, execSync } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+
+const PORT_PROXY = 3210;
+const PORT_MOSS = 8000;
+
+let mossProc = null;
+let win = null;
+let browserWin = null;   // 内置浏览器（顶层窗口，共享 persist:douyin-scrape 会话）
+let serverRef = null;   // web/server.js 的导出（registerMedia / DL_DIR / ensureDLDir）
+
+/* 单实例：重复双击时不再起新进程，而是把已有窗口调到前台 */
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) app.quit();
+app.on('second-instance', () => {
+  if (win) {
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  }
+});
+
+/* 禁用 GPU 硬件加速：本应用无需 GPU，且可避免无 GPU 环境（远程/虚拟机）下崩溃 */
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('disable-gpu');
+app.commandLine.appendSwitch('disable-gpu-compositing');
+
+/* 项目根目录：开发时是 electron 的上级；打包后从 exe 位置向上查找含 .venv 的目录 */
+function getRoot() {
+  if (!app.isPackaged) return path.join(__dirname, '..');
+  let dir = path.dirname(process.execPath);
+  for (let i = 0; i < 4; i++) {
+    if (fs.existsSync(path.join(dir, '.venv', 'Scripts', 'python.exe'))) return dir;
+    dir = path.dirname(dir);
+  }
+  return path.dirname(process.execPath);
+}
+
+/* 按端口杀掉旧进程（Windows） */
+function killPort(port) {
+  if (process.platform !== 'win32') return;
+  try {
+    const out = execSync(`netstat -ano | findstr ":${port} " | findstr "LISTENING"`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const pids = new Set();
+    out.split(/\r?\n/).forEach(line => {
+      const m = line.trim().match(/(\d+)\s*$/);
+      if (m) pids.add(m[1]);
+    });
+    pids.forEach(pid => {
+      try { execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' }); } catch (e) {}
+    });
+  } catch (e) {}
+}
+
+/* 启动 MOSS 模型服务（Python，隐藏窗口） */
+function startMoss() {
+  const root = getRoot();
+  const python = path.join(root, '.venv', 'Scripts', 'python.exe');
+  mossProc = spawn(python, [path.join('model', 'moss_api_server.py'), '--port', String(PORT_MOSS)], {
+    cwd: root,
+    windowsHide: true,
+    stdio: 'ignore'
+  });
+  mossProc.on('exit', () => { mossProc = null; });
+}
+
+/* 启动网页代理（直接在 Electron 主进程内运行 server.js，监听 3210） */
+function startProxy() {
+  const root = getRoot();
+  try { serverRef = require(path.join(root, 'web', 'server.js')); } catch (e) { console.error('代理启动失败', e); }
+}
+
+/* ============ 抖音应用内一键下载（真实浏览器抓取，不依赖第三方插件） ============ */
+const DY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+const DY_EXTRACT_JS = `(function(){
+  try{
+    var d = window._ROUTER_DATA || null;
+    if(!d){ var el=document.getElementById('RENDER_DATA'); if(el&&el.textContent){ try{ d=JSON.parse(decodeURIComponent(el.textContent)); }catch(e){} } }
+    if(!d) return {ok:false, why:'no-data'};
+    var item=null;
+    (function walk(o,dep){ if(item||dep>9) return; if(o&&typeof o==='object'){ if(o.video&&(o.video.playAddr||o.video.download_addr||o.video.uri)){ item=o; return;} for(var k in o){ walk(o[k],dep+1); if(item) return; } } })(d,0);
+    if(!item) return {ok:false, why:'no-item'};
+    var v=item.video||{};
+    var list=(v.playAddr&&v.playAddr.url_list)||((v.download_addr&&v.download_addr.url_list))||[];
+    var play='';
+    for(var i=0;i<list.length;i++){ if(typeof list[i]==='string'&&/^https?:/.test(list[i])){ play=list[i]; break; } }
+    play=play.replace(/playwm/,'play');
+    return {ok:!!play, id:(item.aweme_id||item.awemeId||''), title:(item.desc||''), duration:(v.duration||item.duration||0), play:play};
+  }catch(e){ return {ok:false, why:String(e)}; }
+})()`;
+function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+function downloadWithNet(part, url, dest, onBytes){
+  return new Promise((resolve, reject) => {
+    const req = net.request({ url, session: part, method: 'GET', redirect: 'follow' });
+    req.setHeader('Referer', 'https://www.douyin.com/');
+    req.setHeader('User-Agent', DY_UA);
+    const ws = fs.createWriteStream(dest);
+    let settled = false, received = 0, total = 0;
+    const fail = (e) => { if (settled) return; settled = true; try { ws.end(); } catch (_) {} reject(e); };
+    req.on('response', (r) => {
+      if (r.statusCode >= 400) return fail(new Error('下载被拒绝 HTTP ' + r.statusCode));
+      total = parseInt(r.headers['content-length'] || '0', 10) || 0;
+      r.on('data', (c) => { received += c.length; ws.write(c); if (onBytes) { try { onBytes(received, total); } catch (_) {} } });
+      r.on('end', () => { if (settled) return; settled = true; ws.end(() => resolve()); });
+      r.on('error', fail);
+      r.resume();
+    });
+    req.on('error', fail);
+    req.end();
+    setTimeout(() => fail(new Error('下载超时')), 180000);
+  });
+}
+async function douyinFetch(url, onProgress){
+  const prog = (p, note) => { try { if (onProgress) onProgress(p, note); } catch (_) {} };
+  if (!serverRef || !serverRef.registerMedia) throw new Error('服务未就绪');
+  serverRef.ensureDLDir();
+  const partition = 'persist:douyin-scrape';
+  const part = session.fromPartition(partition);
+  const bwin = new BrowserWindow({
+    show: false, width: 1280, height: 820,
+    backgroundColor: '#ffffff',
+    webPreferences: { partition, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false }
+  });
+  bwin.webContents.setUserAgent(DY_UA);
+  try {
+    prog(5, '正在打开抖音页面…');
+    await bwin.loadURL(url);
+    prog(15, '页面已打开，正在解析视频信息…');
+    let info = await bwin.webContents.executeJavaScript(DY_EXTRACT_JS, true).catch(() => null);
+    for (let i = 0; i < 40 && !(info && info.ok); i++){
+      prog(15 + Math.round(i / 40 * 10), '正在解析视频信息…');
+      await sleep(500);
+      info = await bwin.webContents.executeJavaScript(DY_EXTRACT_JS, true).catch(() => null);
+    }
+    if (!(info && info.ok && info.play)) {
+      // 可能需要登录/验证：把窗口显示出来让用户处理，再等最多 3 分钟
+      bwin.show(); bwin.focus();
+      prog(26, '需要登录/验证抖音：请在弹出的窗口里完成，完成后会自动继续…');
+      const end = Date.now() + 180000;
+      while (Date.now() < end && !(info && info.ok && info.play)){
+        await sleep(1000);
+        if (bwin.isDestroyed()) break;
+        info = await bwin.webContents.executeJavaScript(DY_EXTRACT_JS, true).catch(() => null);
+      }
+    }
+    if (!(info && info.ok && info.play)) throw new Error('未能解析到抖音视频地址（可能需在该窗口登录/验证后重试）');
+    const id = (info.id || String(Date.now())).replace(/[^\w.-]/g, '_');
+    const dest = path.join(serverRef.DL_DIR, 'dy_' + id + '.mp4');
+    prog(30, '解析成功，开始下载视频…');
+    await downloadWithNet(part, info.play, dest, (recv, tot) => {
+      if (tot > 0) prog(30 + Math.round((recv / tot) * 68), '下载视频 ' + Math.round(recv / 1048576) + ' / ' + Math.round(tot / 1048576) + ' MB');
+    });
+    if (!fs.existsSync(dest) || fs.statSync(dest).size < 1024) throw new Error('下载文件为空或过小');
+    prog(99, '下载完成，准备导入…');
+    return { file: '/media/' + serverRef.registerMedia(dest), title: info.title || ('抖音视频 ' + id), duration: Math.round((info.duration || 0) / 1000) };
+  } finally {
+    if (bwin && !bwin.isDestroyed()) bwin.destroy();
+  }
+}
+
+/* 轮询模型加载进度，通过 IPC 发给加载页，就绪后切换到主界面 */
+function pollProgress() {
+  const check = () => {
+    if (!win || win.isDestroyed()) return;
+    const req = http.get(`http://127.0.0.1:${PORT_MOSS}/progress`, res => {
+      let body = '';
+      res.on('data', c => body += c);
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(body);
+          if (win && !win.isDestroyed()) win.webContents.send('progress', data);
+          if (data.percent >= 100) {
+            setTimeout(() => {
+              if (win && !win.isDestroyed()) win.loadURL(`http://localhost:${PORT_PROXY}`);
+            }, 600);
+            return;
+          }
+        } catch (e) {}
+        setTimeout(check, 500);
+      });
+    });
+    req.on('error', () => setTimeout(check, 800));
+  };
+  check();
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1000,
+    minHeight: 640,
+    backgroundColor: '#ffffff',
+    autoHideMenuBar: true,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload.js') }
+  });
+  Menu.setApplicationMenu(null);
+  win.loadFile(path.join(__dirname, 'loading.html'));   /* 先显示加载进度页 */
+  win.on('closed', () => { win = null; });
+}
+
+/* ============ 播放即截流：复刻"抖音下载大师"的网络嗅探技术 ============ */
+/* 原理：不解析页面、不调接口、不伪造签名；浏览器自己播放视频时发出的真实媒体请求被我们截获并下载。 */
+const BROWSER_PARTITION = 'persist:douyin-scrape';
+let snifferAttached = false;
+const SNIFFED = [];   // {url, mime, size, wcId, ts}
+function isMediaMime(m){ return /^video\//i.test(m || '') || /mpegurl|dash|mp2t/i.test(m || ''); }
+function attachSniffer(){
+  if (snifferAttached) return; snifferAttached = true;
+  try {
+    session.fromPartition(BROWSER_PARTITION).webRequest.onResponseStarted((details) => {
+      try {
+        const headers = details.responseHeaders || {};
+        let ct = '', size = 0;
+        for (const k in headers) {
+          const lk = k.toLowerCase();
+          if (lk === 'content-type') ct = String(headers[k][0] || '');
+          if (lk === 'content-length') size = parseInt(headers[k][0], 10) || 0;
+        }
+        const isMedia = details.resourceType === 'media' || isMediaMime(ct) || /\.(mp4|webm|m4v|mov|m3u8|mpd)(\?|$)/i.test(details.url);
+        if (!isMedia) return;
+        SNIFFED.push({ url: details.url, mime: ct, size, wcId: details.webContentsId, ts: Date.now() });
+        if (SNIFFED.length > 150) SNIFFED.splice(0, SNIFFED.length - 150);
+      } catch (_) {}
+    });
+  } catch (e) { console.error('嗅探器挂载失败', e); }
+}
+/* ---- CDP 录制器：把播放器实际收到的媒体分段原样录下，绕开防盗链 ---- */
+const CAPTURED = {};   // wcId -> [ {url, mime, base64, size, ts} ]
+function clog(msg){
+  try { fs.appendFileSync(path.join(getRoot(), 'capture_debug.log'), '[' + new Date().toISOString() + '] ' + msg + '\n'); } catch (_) {}
+}
+function sendStatus(text, pct){
+  try { if (win && !win.isDestroyed()) win.webContents.send('capture-status', { text, pct }); } catch (_) {}
+}
+function attachRecorder(wc){
+  try {
+    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+  } catch (e) { return; }
+  wc.debugger.sendCommand('Network.enable').catch(() => {});
+  const pending = new Map();
+  wc.debugger.on('message', (event, method, params) => {
+    try {
+      if (method === 'Network.responseReceived') {
+        const r = params.response || {};
+        const mt = r.mimeType || '';
+        if (/video\/|audio\/|mpegurl|mp2t|octet-stream/.test(mt) || /\.(mp4|m4s|m4v|m4a|ts)(\?|$)/i.test(r.url)) {
+          pending.set(params.requestId, { url: r.url, mime: mt });
+        }
+      } else if (method === 'Network.loadingFinished') {
+        const meta = pending.get(params.requestId);
+        if (!meta) return;
+        pending.delete(params.requestId);
+        wc.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId }).then(body => {
+          const arr = CAPTURED[wc.id] || (CAPTURED[wc.id] = []);
+          arr.push({
+            url: meta.url, mime: meta.mime,
+            base64: body.base64Encoded ? body.body : Buffer.from(body.body, 'binary').toString('base64'),
+            size: params.encodedDataLength || 0, ts: Date.now()
+          });
+          if (arr.length > 500) arr.splice(0, arr.length - 500);
+        }).catch(() => {});
+      }
+    } catch (_) {}
+  });
+}
+function classifyInit(buf){
+  const s = buf.toString('latin1');
+  const vi = s.indexOf('vide'); const au = s.indexOf('soun');
+  if (vi >= 0 && (au < 0 || vi < au)) return 'video';
+  if (au >= 0) return 'audio';
+  return null;
+}
+function runFfmpeg(args){
+  return new Promise((resolve, reject) => {
+    const p = spawn(ffmpegExe(), args, { windowsHide: true });
+    let errbuf = '';
+    p.stderr.on('data', d => { errbuf += d.toString(); });
+    p.on('error', e => reject(new Error('ffmpeg 启动失败：' + e.message)));
+    p.on('close', code => code === 0 ? resolve() : reject(new Error('ffmpeg 失败：' + ((errbuf.split(/\r?\n/).filter(Boolean).slice(-1)[0]) || code))));
+    setTimeout(() => { try { p.kill(); } catch (_) {} }, 300000);
+  });
+}
+async function muxCaptured(list, dest){
+  const groups = new Map();
+  for (const c of list) {
+    let u; try { u = new URL(c.url); } catch (_) { continue; }
+    const key = u.host + u.pathname;   // 同一轨的分段共享 path，query 里是字节范围/序号
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+  const lists = [...groups.values()]
+    .map(arr => ({ arr, buf: Buffer.concat(arr.map(c => Buffer.from(c.base64, 'base64'))) }))
+    .filter(g => g.buf.length > 0)
+    .sort((a, b) => b.buf.length - a.buf.length);
+  if (!lists.length) throw new Error('没有捕获到媒体分段（请先播放视频）');
+  let videoBuf = null, audioBuf = null;
+  for (const g of lists) {
+    const t = classifyInit(g.buf);
+    if (t === 'video' && !videoBuf) videoBuf = g.buf;
+    else if (t === 'audio' && !audioBuf) audioBuf = g.buf;
+  }
+  const tmpV = dest + '.v.mp4', tmpA = dest + '.a.mp4';
+  try {
+    if (videoBuf && audioBuf) {
+      fs.writeFileSync(tmpV, videoBuf); fs.writeFileSync(tmpA, audioBuf);
+      await runFfmpeg(['-y', '-i', tmpV, '-i', tmpA, '-c', 'copy', '-shortest', dest]);
+    } else if (videoBuf) {
+      fs.writeFileSync(tmpV, videoBuf);
+      await runFfmpeg(['-y', '-i', tmpV, '-c', 'copy', dest]);
+    } else {
+      fs.writeFileSync(tmpV, lists[0].buf);
+      await runFfmpeg(['-y', '-i', tmpV, '-c', 'copy', dest]);
+    }
+  } finally {
+    for (const f of [tmpV, tmpA]) { try { fs.unlinkSync(f); } catch (_) {} }
+  }
+}
+function scrubToEnd(wc){
+  return wc.executeJavaScript(`(function(){
+      return new Promise(function(resolve){
+        var v=document.querySelector('video'); if(!v) return resolve(false);
+        var dur=v.duration||0; if(!dur||!isFinite(dur)) return resolve(false);
+        v.muted=true;
+        var step=Math.max(2, dur/60);
+        var t=0, done=false;
+        function fin(){ if(done)return; done=true; setTimeout(function(){resolve(true);},800); }
+        function isBuf(x){ try{ for(var i=0;i<v.buffered.length;i++){ if(x>=v.buffered.start(i)&&x<=v.buffered.end(i)) return true; } }catch(e){} return false; }
+        function adv(){ t+=step; if(t>=dur){ try{v.currentTime=Math.max(0,dur-0.2);}catch(e){} fin(); return; } try{v.currentTime=t;}catch(e){} wait(); }
+        function wait(){ var n=0; (function poll(){ if(done)return; if(isBuf(t)||n>20){ adv(); } else { n++; setTimeout(poll,150); } })(); }
+        setTimeout(fin, 90000);  // 总超时兜底
+        adv();
+      });
+    })()`, true).catch(() => false);
+}
+function findManifest(wcId){
+  const hit = (s) => /mpegurl|dash\+xml|\.m3u8(\?|$)|\.mpd(\?|$)/i.test((s.url || '') + ' ' + (s.mime || ''));
+  const fromSniff = SNIFFED.filter(s => s.wcId === wcId && hit(s));
+  if (fromSniff.length) return fromSniff[fromSniff.length - 1].url;
+  const fromCap = (CAPTURED[wcId] || []).filter(hit);
+  if (fromCap.length) return fromCap[fromCap.length - 1].url;
+  return null;
+}
+function grabPlayingSrc(wc){
+  return wc.executeJavaScript(`(function(){
+      var v=document.querySelector('video'); var src='';
+      if(v){ src=v.currentSrc||v.src||''; if(!src){ var s=v.querySelector('source'); if(s) src=s.src||''; } }
+      return { src: src||'', title: document.title||'' };
+    })()`, true).catch(() => ({ src: '', title: '' }));
+}
+function ffmpegExe(){ return path.join(getRoot(), 'tools', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'); }
+function cookiesHeader(part, urlStr){
+  return new Promise((resolve) => {
+    try {
+      const u = new URL(urlStr);
+      part.cookies.get({ url: u.origin }).then(cs => resolve(cs.map(c => c.name + '=' + c.value).join('; '))).catch(() => resolve(''));
+    } catch (_) { resolve(''); }
+  });
+}
+function downloadStream(part, url, referer, dest, onProgress){
+  return new Promise((resolve, reject) => {
+    const req = net.request({ url, session: part, method: 'GET', redirect: 'follow' });
+    if (referer) req.setHeader('Referer', referer);
+    req.setHeader('User-Agent', DY_UA);
+    const ws = fs.createWriteStream(dest);
+    let settled = false, received = 0, total = 0;
+    const fail = (e) => { if (settled) return; settled = true; try { ws.end(); } catch (_) {} reject(e); };
+    req.on('response', (r) => {
+      const mime = String(r.headers['content-type'] || '');
+      if (r.statusCode >= 400) return fail(new Error('下载被拒绝 HTTP ' + r.statusCode));
+      if (/mpegurl/i.test(mime) || /\.m3u8(\?|$)/i.test(url)) { try { ws.end(); } catch (_) {} settled = true; return resolve({ mime: 'hls' }); }
+      total = parseInt(r.headers['content-length'] || '0', 10) || 0;
+      r.on('data', (c) => { received += c.length; ws.write(c); if (onProgress) { try { onProgress(received, total); } catch (_) {} } });
+      r.on('end', () => { if (settled) return; settled = true; ws.end(() => resolve({ mime })); });
+      r.on('error', fail);
+      r.resume();
+    });
+    req.on('error', fail);
+    req.end();
+    setTimeout(() => fail(new Error('下载超时')), 180000);
+  });
+}
+function downloadViaBrowser(wc, part, url, dest, referer){
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onWill = (e, item) => {
+      if (item.getURL() !== url) return;
+      item.setSavePath(dest);
+      item.once('done', (ev, state) => {
+        if (state === 'completed') finish(resolve);
+        else finish(reject, new Error('下载状态：' + state));
+      });
+    };
+    const finish = (fn, val) => {
+      try { part.webRequest.onBeforeSendHeaders(null); } catch (_) {}
+      part.removeListener('will-download', onWill);
+      if (!settled) { settled = true; fn(val); }
+    };
+    if (referer) {
+      part.webRequest.onBeforeSendHeaders((details, callback) => {
+        const h = Object.assign({}, details.requestHeaders);
+        h['Referer'] = referer; h['User-Agent'] = DY_UA;
+        callback({ requestHeaders: h });
+      });
+    }
+    part.on('will-download', onWill);
+    wc.downloadURL(url);
+    setTimeout(() => finish(reject, new Error('下载超时')), 180000);
+  });
+}
+function ffmpegDownload(url, referer, cookie, dest){
+  return new Promise((resolve, reject) => {
+    const headers = 'Referer: ' + (referer || '') + '\r\n' + 'User-Agent: ' + DY_UA + '\r\n' + (cookie ? 'Cookie: ' + cookie + '\r\n' : '');
+    const args = ['-y', '-headers', headers, '-i', url, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', dest];
+    const p = spawn(ffmpegExe(), args, { windowsHide: true });
+    let errbuf = '';
+    p.stderr.on('data', d => { errbuf += d.toString(); });
+    p.on('error', e => reject(new Error('ffmpeg 启动失败：' + e.message)));
+    p.on('close', code => code === 0 ? resolve() : reject(new Error('ffmpeg 合成失败：' + ((errbuf.split(/\r?\n/).filter(Boolean).slice(-1)[0]) || code))));
+    setTimeout(() => { try { p.kill(); } catch (_) {} }, 300000);
+  });
+}
+async function captureMedia(wc){
+  if (!serverRef || !serverRef.registerMedia) throw new Error('服务未就绪');
+  serverRef.ensureDLDir();
+  const part = session.fromPartition(BROWSER_PARTITION);
+  const pageUrl = wc.getURL();
+  const wcId = wc.id;
+  const playing = await grabPlayingSrc(wc);
+  const cands = [];
+  const pushCand = (u, mime, size) => { if (u && /^https?:/i.test(u)) cands.push({ url: u, mime: mime || '', size: size || 0 }); };
+  pushCand(playing.src, '', 1);
+  SNIFFED.filter(s => s.wcId === wcId).forEach(s => pushCand(s.url, s.mime, s.size));
+  const score = (c) => {
+    const key = (c.url + ' ' + c.mime).toLowerCase();
+    let s = c.size || 0;
+    if (/video\/mp4|\.mp4|\.m4v/.test(key)) s += 1e12;
+    else if (/video\/webm|\.webm/.test(key)) s += 5e11;
+    else if (/mpegurl|\.m3u8|\.mpd/.test(key)) s += 1e11;
+    return s;
+  };
+  cands.sort((a, b) => score(b) - score(a));
+  const best = cands[0];
+  const baseName = ((playing.title || '在线视频').replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim() || '在线视频').slice(0, 80);
+  if (!best) throw new Error('没抓到可下载的视频流（请先播放一下）');
+  const dest = path.join(serverRef.DL_DIR, 'cap_' + Date.now().toString(36) + '.mp4');
+  const captured = CAPTURED[wcId] || [];
+  const manifest = findManifest(wcId);
+  const looksHls = /mpegurl|\.m3u8(\?|$)/i.test(best.url + ' ' + best.mime);
+  const summary = {};
+  captured.forEach(c => { const k = (c.mime || 'nomime'); summary[k] = (summary[k] || 0) + 1; });
+  clog('IMPORT page=' + pageUrl + ' captured=' + captured.length + ' manifest=' + (manifest || 'NONE') + ' best=' + (best && best.url) + ' mimes=' + JSON.stringify(summary));
+  let ok = false, lastErr = '';
+  if (manifest) {
+    sendStatus('抓到播放清单，正在下载全部分段…', 30);
+    clog('PATH=manifest url=' + manifest);
+    try {
+      const cookie = await cookiesHeader(part, manifest);
+      await ffmpegDownload(manifest, pageUrl, cookie, dest);
+      ok = fs.existsSync(dest) && fs.statSync(dest).size > 1024;
+    } catch (e) { lastErr = '清单：' + e.message; clog('manifest ERR ' + e.message); }
+  }
+  if (!ok && captured.length) {
+    sendStatus('用已录分段合成…', 55);
+    clog('PATH=captured-mux n=' + captured.length);
+    try { await muxCaptured(captured, dest); ok = fs.existsSync(dest) && fs.statSync(dest).size > 1024; }
+    catch (e) { lastErr += (lastErr ? '\n' : '') + '合成：' + e.message; clog('mux ERR ' + e.message); }
+  }
+  if (!ok) {
+    sendStatus('直链下载…', 70);
+    clog('PATH=direct best=' + (best && best.url));
+    try {
+      if (looksHls) { const cookie = await cookiesHeader(part, best.url); await ffmpegDownload(best.url, pageUrl, cookie, dest); }
+      else await downloadViaBrowser(wc, part, best.url, dest, pageUrl);
+      ok = fs.existsSync(dest) && fs.statSync(dest).size > 1024;
+    } catch (e) { lastErr += (lastErr ? '\n' : '') + '下载：' + e.message; clog('direct ERR ' + e.message); }
+  }
+  if (!ok) throw new Error(lastErr || '截获失败');
+  clog('OK dest=' + dest + ' size=' + fs.statSync(dest).size);
+  return { dest, baseName };
+}
+async function importCurrentPageMedia(){
+  if (!browserWin || browserWin.isDestroyed() || !win || win.isDestroyed()) return;
+  win.show(); win.focus();
+  try {
+    const { dest, baseName } = await captureMedia(browserWin.webContents);
+    sendStatus('截获完成，开始导入转写', 100);
+    win.webContents.send('import-media', { url: '/media/' + serverRef.registerMedia(dest), name: baseName + '.mp4' });
+  } catch (e) {
+    sendStatus('截获失败', 0);
+    dialog.showMessageBox(browserWin, { type: 'warning', message: '截流下载失败', detail: String(e.message || e) + '\n请确认视频已播放，或换一个视频再试。' });
+  }
+}
+/* ---- 全自动：打开链接→缓冲两秒拿到"整轨URL"→整轨下载+合并（完整音视频） ---- */
+async function douyinAutoFetch(url, onProg){
+  const prog = (p, n) => { try { if (onProg) onProg(p, n); } catch (_) {} };
+  if (!serverRef || !serverRef.registerMedia) throw new Error('服务未就绪');
+  serverRef.ensureDLDir();
+  attachSniffer();
+  const part = session.fromPartition(BROWSER_PARTITION);
+  const w = new BrowserWindow({
+    show: false, width: 1100, height: 760, backgroundColor: '#fff',
+    webPreferences: { partition: BROWSER_PARTITION, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
+  });
+  w.webContents.setUserAgent(DY_UA);
+  hardenWebContents(w.webContents);   /* 拦截唤起App/外部应用跳转 */
+  try {
+    prog(5, '正在打开抖音页面…');
+    await w.loadURL(url);
+    // 自动静音播放，逼播放器缓冲，从而暴露 视频轨/音频轨 的完整 URL
+    await w.webContents.executeJavaScript(`(function(){var v=document.querySelector('video');if(v){v.muted=true;try{v.play();}catch(e){}}return true;})()`, true).catch(() => {});
+    const wcId = w.webContents.id;
+    let vUrl = null, aUrl = null;
+    for (let i = 0; i < 40; i++) {
+      const list = SNIFFED.filter(s => s.wcId === wcId);
+      if (!vUrl) { const m = list.find(s => /media-video/i.test(s.url)); if (m) vUrl = m.url; }
+      if (!aUrl) { const m = list.find(s => /media-audio/i.test(s.url)); if (m) aUrl = m.url; }
+      if (vUrl && aUrl && vUrl !== aUrl) break;
+      prog(10 + Math.round(i / 40 * 15), '正在获取视频流地址…');
+      await sleep(500);
+    }
+    if (aUrl && aUrl === vUrl) aUrl = null;   // 防把同一轨当两轨
+    clog('AUTO vUrl=' + (vUrl || 'NONE') + ' aUrl=' + (aUrl || 'NONE'));
+    if (!vUrl) throw new Error('没拿到视频流地址（页面可能需要登录/验证）');
+    const cookie = await cookiesHeader(part, vUrl);
+    const H = 'Referer: https://www.douyin.com/\r\nUser-Agent: ' + DY_UA + '\r\n' + (cookie ? 'Cookie: ' + cookie + '\r\n' : '');
+    const dest = path.join(serverRef.DL_DIR, 'dy_' + Date.now().toString(36) + '.mp4');
+    prog(30, '正在下载完整视频+音频…');
+    if (aUrl) {
+      await runFfmpeg(['-y', '-headers', H, '-i', vUrl, '-headers', H, '-i', aUrl, '-c', 'copy', '-shortest', dest]);
+    } else {
+      await runFfmpeg(['-y', '-headers', H, '-i', vUrl, '-c', 'copy', dest]);
+    }
+    if (!fs.existsSync(dest) || fs.statSync(dest).size < 1024) throw new Error('下载文件为空或过小');
+    prog(99, '下载完成，准备导入…');
+    const title = await w.webContents.executeJavaScript(`document.title||''`, true).catch(() => '');
+    return { file: '/media/' + serverRef.registerMedia(dest), title: (title || '抖音视频').replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim(), duration: 0 };
+  } finally {
+    if (w && !w.isDestroyed()) w.destroy();
+  }
+}
+/* ---- 自动截获：点开视频即后台截获，完成后询问是否转写 ---- */
+const AUTO_DONE = new Set();
+function maybeAutoCapture(wc){
+  const pageUrl = wc.getURL();
+  const key = wc.id + '|' + pageUrl;
+  if (AUTO_DONE.has(key) || !/^https?:/i.test(pageUrl)) return;
+  wc.executeJavaScript(`!!(document.querySelector('video') && document.querySelector('video').duration>0)`, true)
+    .catch(() => false)
+    .then((has) => {
+      if (!has || AUTO_DONE.has(key)) return;
+      AUTO_DONE.add(key);
+      (async () => {
+        try {
+          sendStatus('正在后台截获视频…', 10);
+          const { dest, baseName } = await captureMedia(wc);
+          sendStatus('截获完成', 100);
+          if (win && !win.isDestroyed()) win.webContents.send('capture-ready', { url: '/media/' + serverRef.registerMedia(dest), name: baseName + '.mp4' });
+        } catch (e) { sendStatus('截获失败', 0); clog('auto ERR ' + e.message); }
+      })();
+    });
+}
+
+/* ---------- 窗口加固：拦截"唤起App/外部应用"跳转，只允许 http(s) ---------- */
+function hardenWebContents(wc){
+  // 阻止跳转到 snssdk/bytedance 等自定义协议（会弹"用其他软件打开"）
+  wc.on('will-navigate', (e, url) => {
+    if (!/^https?:/i.test(url)) { e.preventDefault(); }
+  });
+  // 拦截页面开新窗/外部应用；http 弹窗改为在当前窗口打开
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) { wc.loadURL(url); }
+    return { action: 'deny' };
+  });
+}
+
+/* ---------- 内置浏览器（顶层窗口，共享抖音登录会话） ---------- */
+function openBrowserWindow(url) {
+  if (browserWin && !browserWin.isDestroyed()) {
+    if (url && /^https?:\/\//i.test(url)) browserWin.loadURL(url);
+    browserWin.show(); browserWin.focus();
+    return;
+  }
+  browserWin = new BrowserWindow({
+    width: 1200, height: 820, backgroundColor: '#ffffff',
+    title: 'AI听记 · 内置浏览器', autoHideMenuBar: false,
+    webPreferences: { partition: BROWSER_PARTITION, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
+  });
+  attachSniffer();   /* 挂载媒体嗅探器（播放即截流） */
+  attachRecorder(browserWin.webContents);   /* 挂载 CDP 录制器（录下真实媒体分段） */
+  browserWin.webContents.setUserAgent(DY_UA);
+  hardenWebContents(browserWin.webContents);   /* 拦截唤起App/外部应用跳转 */
+  const menu = Menu.buildFromTemplate([
+    { label: '导航', submenu: [
+      { label: '← 后退', accelerator: 'Alt+Left', click: () => { if (browserWin && browserWin.webContents.canGoBack()) browserWin.webContents.goBack(); } },
+      { label: '前进 →', accelerator: 'Alt+Right', click: () => { if (browserWin && browserWin.webContents.canGoForward()) browserWin.webContents.goForward(); } },
+      { label: '刷新', accelerator: 'CmdOrCtrl+R', click: () => { if (browserWin) browserWin.webContents.reload(); } },
+      { type: 'separator' },
+      { label: '打开抖音首页', click: () => { if (browserWin) browserWin.loadURL('https://www.douyin.com/'); } },
+      { label: '打开剪贴板里的链接', click: () => {
+          const t = (clipboard.readText() || '').trim().split(/\s+/)[0];
+          if (/^https?:\/\//i.test(t) && browserWin) browserWin.loadURL(t);
+          else dialog.showMessageBox(browserWin, { type: 'info', message: '剪贴板里没有链接', detail: '请先复制视频链接（如抖音 App「复制链接」），再点这个菜单项。' });
+        } },
+    ]},
+    { label: '导入', submenu: [
+      { label: '⬇ 导入当前页面视频（先播放一下）→ 下载并转写', accelerator: 'CmdOrCtrl+I', click: () => { importCurrentPageMedia(); } },
+    ]},
+  ]);
+  browserWin.setMenu(menu);
+  browserWin.setMenuBarVisibility(true);
+  browserWin.on('closed', () => { browserWin = null; });
+  browserWin.loadURL((url && /^https?:\/\//i.test(url)) ? url : 'https://www.douyin.com/');
+}
+
+function registerBrowserIpc() {
+  ipcMain.on('open-browser', (_e, url) => { openBrowserWindow(url); });
+}
+
+app.whenReady().then(() => {
+  if (!gotTheLock) return;   /* 未拿到单实例锁的进程直接退出，不启动服务 */
+  killPort(PORT_PROXY);
+  killPort(PORT_MOSS);
+  startProxy();      /* 网页代理快，先启动 */
+  global.__douyinFetcher = douyinAutoFetch;   /* 抖音：全自动 整轨下载+合并 */
+  registerBrowserIpc();                    /* 内置浏览器：open-browser IPC */
+  createWindow();    /* 立即弹窗（加载页），不等待模型 */
+  startMoss();       /* 模型后台加载 */
+  pollProgress();    /* 轮询加载进度，就绪后自动切换主界面 */
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    if (mossProc) { try { mossProc.kill(); } catch (e) {} }
+    app.quit();
+  }
+});
+
+app.on('before-quit', () => {
+  if (mossProc) { try { mossProc.kill(); } catch (e) {} }
+});

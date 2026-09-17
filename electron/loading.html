@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<title>AI 听记</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    height:100vh; display:flex; align-items:center; justify-content:center;
+    background:linear-gradient(160deg,#f6f9ff 0%,#eef4ff 100%);
+    font-family:-apple-system,'Microsoft YaHei','PingFang SC',sans-serif;
+    -webkit-user-select:none; user-select:none;
+  }
+  .box { text-align:center; padding:0 40px; }
+  .logo {
+    width:88px; height:88px; margin:0 auto; border-radius:24px;
+    background:linear-gradient(135deg,#0089ff,#006fd6);
+    display:flex; align-items:center; justify-content:center;
+    box-shadow:0 10px 28px rgba(0,137,255,.28);
+  }
+  .logo svg { width:46px; height:46px; }
+  .title { font-size:20px; font-weight:600; color:#2a2f36; margin-top:22px; letter-spacing:1px; }
+  .pct { font-size:40px; font-weight:700; color:#0089ff; margin-top:22px; font-variant-numeric:tabular-nums; }
+  .msg { font-size:13px; color:#8a9099; margin-top:8px; line-height:1.7; min-height:22px; }
+  .bar {
+    width:280px; height:6px; background:#dfe8f5; border-radius:3px;
+    margin:24px auto 0; overflow:hidden;
+  }
+  .bar i {
+    display:block; height:100%; width:0%;
+    background:linear-gradient(90deg,#0089ff,#4fb0ff);
+    border-radius:3px; transition:width .4s ease;
+  }
+  .tip { font-size:12px; color:#b0b6bf; margin-top:14px; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="9" y="2" width="6" height="11" rx="3"/>
+        <path d="M5 10v1a7 7 0 0 0 14 0v-1"/>
+        <line x1="12" y1="19" x2="12" y2="22"/>
+      </svg>
+    </div>
+    <div class="title">AI 听记</div>
+    <div class="pct" id="pct">0%</div>
+    <div class="msg" id="msg">正在启动本地服务…</div>
+    <div class="bar"><i id="bar"></i></div>
+    <div class="tip">模型就绪后自动进入应用</div>
+  </div>
+  <script>
+    var pctEl = document.getElementById('pct');
+    var barEl = document.getElementById('bar');
+    var msgEl = document.getElementById('msg');
+    if (window.api && window.api.onProgress) {
+      window.api.onProgress(function (data) {
+        var p = data.percent || 0;
+        pctEl.textContent = p + '%';
+        barEl.style.width = p + '%';
+        if (data.msg) msgEl.textContent = data.msg;
+      });
+    }
+  </script>
+</body>
+</html>

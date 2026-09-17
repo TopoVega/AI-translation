@@ -1,0 +1,33 @@
+# ---------- Python ----------
+.venv/
+__pycache__/
+*.pyc
+*.py[cod]
+
+# ---------- Node ----------
+node_modules/
+
+# ---------- 构建产物 ----------
+dist/
+
+# ---------- 模型权重（1.8GB，需单独下载） ----------
+model/moss-model/
+
+# ---------- 上游模型源码（自带 .git 的独立仓库，勿纳入本仓库） ----------
+model/MOSS-Transcribe-Diarize/
+
+# ---------- 外部二进制（220MB，按需下载，见 tools/README.md） ----------
+tools/*.exe
+
+# ---------- 运行时日志与状态（含敏感信息，禁止提交） ----------
+*.log
+web/watch.json
+capture_debug.log
+model/moss_server.log
+
+# ---------- 系统 ----------
+.DS_Store
+Thumbs.db
+
+# ---------- 助手工作区状态 ----------
+.workbuddy-ai/
