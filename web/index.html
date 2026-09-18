@@ -618,7 +618,10 @@
           <label style="margin:0">本地存储占用</label>
           <div style="font-size:12px;color:#8a9099;margin-top:4px" id="storeUsage">计算中…</div>
         </div>
-        <button class="btn-cancel" style="width:auto;padding:0 14px" onclick="purgeMedia()">清理原媒体</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+          <button class="btn-cancel" style="width:auto;padding:0 12px" onclick="clearCurrentMediaCache()">删除当前缓存</button>
+          <button class="btn-cancel" style="width:auto;padding:0 12px" onclick="purgeMedia()">清理全部缓存</button>
+        </div>
       </div>
       <div class="cfg-tip" style="margin-top:-6px">
         原音视频单独存放，<b>只在打开记录时加载</b>，列表加载不再占用内存。<br>
@@ -686,6 +689,7 @@
   <div style="height:8px;background:#eef0f3;border-radius:6px;overflow:hidden"><div id="dlProgBar" style="height:100%;width:0%;background:linear-gradient(90deg,#0089ff,#37b24d);transition:width .3s"></div></div>
 </div>
 
+<script src="/mobile-cache.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

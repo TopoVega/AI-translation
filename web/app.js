@@ -102,7 +102,10 @@ function deleteDoc(id){
 }
 
 /* ---------- 原媒体单独存取（按需懒加载，不随记录一起读出） ---------- */
+/* ---------- 原媒体存取：Android App 用 Filesystem，桌面/PWA 用 IndexedDB ---------- */
+const nativeCache = window.AITingjiNativeCache || null;
 function saveMediaBlob(id, blob){
+  if(nativeCache && nativeCache.enabled) return nativeCache.save(id, blob);
   if(!blob || !_idb) return Promise.resolve();
   return new Promise((resolve)=>{
     try {
@@ -114,6 +117,7 @@ function saveMediaBlob(id, blob){
   });
 }
 function loadMediaBlob(id){
+  if(nativeCache && nativeCache.enabled) return nativeCache.load(id);
   if(!_idb) return Promise.resolve(null);
   return new Promise((resolve)=>{
     try {
@@ -125,6 +129,7 @@ function loadMediaBlob(id){
   });
 }
 function deleteMediaBlob(id){
+  if(nativeCache && nativeCache.enabled) return nativeCache.remove(id);
   if(!_idb) return Promise.resolve();
   return new Promise((resolve)=>{
     try {
@@ -136,6 +141,7 @@ function deleteMediaBlob(id){
   });
 }
 function listMediaIds(){
+  if(nativeCache && nativeCache.enabled) return nativeCache.listIds();
   if(!_idb) return Promise.resolve([]);
   return new Promise((resolve)=>{
     try {
@@ -146,8 +152,9 @@ function listMediaIds(){
     } catch(e){ resolve([]); }
   });
 }
-/* 清空全部原媒体（保留转写文本与关键帧），用于回收磁盘 */
+/* 清空全部原媒体（保留转写文本与关键帧），用于回收手机/浏览器磁盘 */
 function purgeAllMedia(){
+  if(nativeCache && nativeCache.enabled) return nativeCache.clear();
   if(!_idb) return Promise.resolve(0);
   return new Promise((resolve)=>{
     try {
@@ -160,6 +167,10 @@ function purgeAllMedia(){
 }
 async function mediaUsageText(){
   try {
+    if(nativeCache && nativeCache.enabled){
+      const bytes = await nativeCache.usage();
+      return bytes >= 1073741824 ? (bytes/1073741824).toFixed(2)+" GB" : Math.round(bytes/1048576)+" MB";
+    }
     if(navigator.storage && navigator.storage.estimate){
       const est = await navigator.storage.estimate();
       if(est && est.usage){
@@ -653,7 +664,7 @@ function addDocFromMedia(file, opts){
       desc: opts.desc || ("已导入本地"+(isVideo?"视频":"音频")+" · AI 转写中…"),
       time:nowStr(), dur, size:(file.size/1048576).toFixed(1)+" MB",
       src:"upload", by:"我", me:true, shared:false,
-      mediaUrl:url, mediaBlob:file, isVideo, realResult:null, frames:null, folderId:curFolderId,
+      mediaUrl:url, mediaBlob:file, hasMedia:true, isVideo, realResult:null, frames:null, folderId:curFolderId,
     };
     docs.unshift(doc); renderList();
     saveDoc(doc);   /* 立即持久化（含原始媒体文件，刷新后可恢复） */
@@ -919,15 +930,29 @@ async function refreshStoreUsage(){
   const el = $("storeUsage"); if(!el) return;
   el.textContent = "占用 " + (await mediaUsageText()) + "（含转写文本与关键帧）";
 }
-/* 只清理原音视频，保留转写文本与关键帧 */
+/* 只清理当前记录的手机/浏览器视频缓存，保留转写文本与关键帧 */
+async function clearCurrentMediaCache(){
+  if(!curDoc){ toast("请先打开一条视频记录"); return; }
+  if(!curDoc.hasMedia){ toast("当前记录没有视频缓存"); return; }
+  if(!confirm("删除当前视频缓存？\n转写文本和关键帧会保留。")) return;
+  await deleteMediaBlob(curDoc.id);
+  if(curDoc.mediaUrl){ try { URL.revokeObjectURL(curDoc.mediaUrl); } catch(e){} }
+  curDoc.mediaUrl = null; curDoc.mediaBlob = null; curDoc.hasMedia = false; curDoc.__mediaSaved = false;
+  await saveDoc(curDoc);
+  setupMedia();
+  toast(nativeCache && nativeCache.enabled ? "已删除手机缓存，电脑端视频不受影响" : "已删除当前媒体缓存");
+  await refreshStoreUsage();
+}
+/* 只清理全部原音视频，保留转写文本与关键帧 */
 async function purgeMedia(){
   if(!confirm("将删除全部已保存的原音视频。\n转写文本与关键帧会完整保留，但记录将无法再回放。\n\n确定继续吗？")) return;
   await purgeAllMedia();
   for(const d of docs){
     if(d.mediaUrl){ try { URL.revokeObjectURL(d.mediaUrl); } catch(e){} }
-    d.mediaUrl = null; d.mediaBlob = null; d.hasMedia = false;
+    d.mediaUrl = null; d.mediaBlob = null; d.hasMedia = false; d.__mediaSaved = false;
+    await saveDoc(d);
   }
-  if(curDoc){ curDoc.mediaUrl = null; curDoc.mediaBlob = null; curDoc.hasMedia = false; setupMedia(); }
+  if(curDoc){ curDoc.mediaUrl = null; curDoc.mediaBlob = null; curDoc.hasMedia = false; curDoc.__mediaSaved = false; setupMedia(); }
   toast("已清理全部原媒体，转写内容保留");
   await refreshStoreUsage();
 }

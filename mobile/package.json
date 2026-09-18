@@ -1,0 +1,21 @@
+{
+  "name": "ai-take-you-to-watch-videos-android",
+  "private": true,
+  "version": "1.0.0",
+  "description": "AI带你看视频 Android 客户端",
+  "scripts": {
+    "sync": "cap sync android",
+    "open": "cap open android",
+    "run": "cap run android",
+    "build": "cap copy android && cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.4.3",
+    "@capacitor/core": "^7.4.3",
+    "@capacitor/filesystem": "^7.1.2",
+    "@capacitor/preferences": "^7.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.4.3"
+  }
+}
