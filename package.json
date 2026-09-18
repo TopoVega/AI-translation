@@ -9,7 +9,8 @@
     "start": "electron .",
     "dist": "chcp 65001 >nul && node scripts/build.js",
     "dist:full": "chcp 65001 >nul && node scripts/build.js --bundle-venv",
-    "lint": "eslint web/app.js web/server.js web/sw.js web/gen-icons.js electron"
+    "lint": "eslint web/app.js web/server.js web/sw.js web/gen-icons.js electron",
+    "test": "node scripts/smoke-test.js"
   },
   "devDependencies": {
     "electron": "^31.7.7",
