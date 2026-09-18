@@ -15,8 +15,12 @@ for /f "delims=" %%i in ('where node 2^>nul') do (
   set "NODE_CMD=%%i"
   goto node_found
 )
-if exist "C:\Users\topol\.workbuddy\binaries\node\versions\22.22.2\node.exe" (
-  set "NODE_CMD=C:\Users\topol\.workbuddy\binaries\node\versions\22.22.2\node.exe"
+if exist "%ProgramFiles%\nodejs\node.exe" (
+  set "NODE_CMD=%ProgramFiles%\nodejs\node.exe"
+  goto node_found
+)
+if exist "%LocalAppData%\Programs\nodejs\node.exe" (
+  set "NODE_CMD=%LocalAppData%\Programs\nodejs\node.exe"
   goto node_found
 )
 echo  [ERROR] Node.js not found. Install from https://nodejs.org

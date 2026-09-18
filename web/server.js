@@ -347,6 +347,29 @@ function newTranscribeJob() {
   if (keys.length > 20) { for (const k of keys.slice(0, keys.length - 20)) delete TRANSCRIBE_JOBS[k]; }
   return TRANSCRIBE_JOBS[id];
 }
+/* 全部转写任务串行执行：同一块显卡同时跑两个 0.9B 推理极易 OOM，
+   而转写搬到服务端后，多个页面/多次提交可能同时到达，这里统一排队。 */
+const JOB_QUEUE = [];
+let jobRunning = false;
+function enqueueTranscribeJob(job, file, cfg) {
+  JOB_QUEUE.push({ job, file, cfg });
+  pumpJobs();
+}
+function pumpJobs() {
+  if (jobRunning) return;
+  const next = JOB_QUEUE.shift();
+  if (!next) return;
+  jobRunning = true;
+  next.job.stage = JOB_QUEUE.length ? "开始处理…" : "开始处理…";
+  runTranscribeJob(next.job, next.file, next.cfg).finally(() => {
+    jobRunning = false;
+    pumpJobs();
+  });
+}
+function queuePosition(id) {
+  const i = JOB_QUEUE.findIndex(x => x.job.id === id);
+  return i < 0 ? 0 : i + 1;
+}
 function ffmpegBin() { return path.join(getToolsDir(), IS_WIN ? "ffmpeg.exe" : "ffmpeg"); }
 function ffprobeBin() { return path.join(getToolsDir(), IS_WIN ? "ffprobe.exe" : "ffprobe"); }
 function toolsReady() { return fs.existsSync(ffmpegBin()) && fs.existsSync(ffprobeBin()); }
@@ -397,6 +420,7 @@ async function runTranscribeJob(job, inputFile, cfg) {
   ensureDLDir();
   const tmpDir = fs.mkdtempSync(path.join(DL_DIR, "job_"));
   try {
+    if (job.cancel) throw new Error("已中止");
     job.status = "running"; job.stage = "提取音轨…"; job.percent = 2;
     const full = path.join(tmpDir, "full.wav");
     await runBin(ffmpegBin(), ["-y", "-i", inputFile, "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", full]);
@@ -651,7 +675,7 @@ const server = http.createServer(async (req, res) => {
       if (!toolsReady()) return sendJSON(res, 500, { error: "未找到 tools/ 下的 ffmpeg 与 ffprobe，无法在服务端处理" });
       const job = newTranscribeJob();
       sendJSON(res, 200, { job: job.id });
-      runTranscribeJob(job, file, cfg);   /* 后台执行，前端轮询状态 */
+      enqueueTranscribeJob(job, file, cfg);   /* 入队串行执行，前端轮询状态 */
     } catch (e) {
       return sendJSON(res, 500, { error: "创建任务失败：" + e.message });
     }
@@ -664,6 +688,9 @@ const server = http.createServer(async (req, res) => {
       const job = TRANSCRIBE_JOBS[id];
       if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
       job.cancel = true;
+      /* 还在排队里的直接出队，不必等它跑起来 */
+      const qi = JOB_QUEUE.findIndex(x => x.job.id === id);
+      if (qi >= 0) { JOB_QUEUE.splice(qi, 1); job.status = "error"; job.error = "已中止"; job.stage = "已中止"; }
       return sendJSON(res, 200, { ok: true });
     } catch (e) { return sendJSON(res, 500, { error: "取消失败：" + e.message }); }
   }
@@ -671,8 +698,12 @@ const server = http.createServer(async (req, res) => {
     const q = new URL(req.url, "http://localhost").searchParams;
     const job = TRANSCRIBE_JOBS[q.get("job")];
     if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
+    const pos = queuePosition(job.id);
     return sendJSON(res, 200, {
-      status: job.status, stage: job.stage, percent: job.percent,
+      status: job.status,
+      stage: pos ? `排队中（前面还有 ${pos} 个任务）` : job.stage,
+      queued: pos > 0,
+      percent: job.percent,
       done: job.done, total: job.total, result: job.result, error: job.error,
     });
   }
