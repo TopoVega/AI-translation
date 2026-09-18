@@ -31,5 +31,8 @@ model/moss_server.log
 .DS_Store
 Thumbs.db
 
+# ---------- 本地安装包（不纳入项目） ----------
+.downloads/
+
 # ---------- 助手工作区状态 ----------
 .workbuddy-ai/
