@@ -1,5 +1,5 @@
 /**
- * AI听记原型 · 本地代理服务器（零依赖，Node 18+）
+ * AI带你看视频 · 本地代理服务器（零依赖，Node 18+）
  * 作用：
  *   1) 静态托管 index.html
  *   2) 代理 /api/transcribe -> 任意 OpenAI 兼容 /v1/audio/transcriptions 端点
@@ -64,6 +64,18 @@ function isAllowedWatchDir(dir) {
    服务本身无任何鉴权，因此除「只监听回环」外，还要挡住来自任意网站的跨站请求
    （DNS-rebinding / CSRF）：带 Origin 头且非本机来源的请求一律 403。 */
 const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+const ALLOWED_ORIGINS = new Set(String(process.env.ALLOWED_ORIGINS || "")
+  .split(",").map(s => s.trim()).filter(Boolean));
+function allowedOrigin(origin, requestHost) {
+  if (!origin) return true;
+  if (LOCAL_ORIGIN.test(origin) || ALLOWED_ORIGINS.has(origin)) return true;
+  /* 手机通过局域网 IP 打开本服务时，Origin 应与当前 Host 完全一致。
+     远程反向代理则应显式配置 ALLOWED_ORIGINS。 */
+  try {
+    const u = new URL(origin);
+    return String(u.host || "").toLowerCase() === String(requestHost || "").toLowerCase();
+  } catch (e) { return false; }
+}
 
 /* ---------- 可选访问令牌 ----------
    默认关闭：仅监听回环 + 同源守卫已经足够。
@@ -469,10 +481,13 @@ async function runTranscribeJob(job, inputFile, cfg) {
 const server = http.createServer(async (req, res) => {
   /* 同源守卫：所有请求（含静态文件）统一在此拦截跨站来源 */
   res.__origin = req.headers.origin || "";
-  if (res.__origin && !LOCAL_ORIGIN.test(res.__origin)) {
-    return sendJSON(res, 403, { error: "跨站请求已被拒绝：本服务仅允许本机访问" });
+  if (res.__origin && !allowedOrigin(res.__origin, req.headers.host)) {
+    return sendJSON(res, 403, { error: "跨站请求已被拒绝：请配置 ALLOWED_ORIGINS" });
   }
-  if (!authorized(req)) {
+  /* 静态页面必须先允许打开，否则用户无法进入设置页填写令牌；
+     API 与媒体资源仍强制令牌。 */
+  const protectedPath = req.url.startsWith("/api/") || req.url.startsWith("/media/");
+  if (protectedPath && !authorized(req)) {
     return sendJSON(res, 401, { error: "需要访问令牌" });
   }
   if (req.method === "OPTIONS") return sendJSON(res, 200, { ok: true });
@@ -487,12 +502,10 @@ const server = http.createServer(async (req, res) => {
         return sendJSON(res, 400, { error: "请输入合法的视频链接（可直接粘贴整段分享文案）" });
       }
 
-      // 抖音：优先走桌面应用内置的"真实浏览器抓取"下载（由 Electron 主进程注入 __douyinFetcher）
-      if (/douyin\.com|iesdouyin\.com/i.test(cleanUrl)) {
-        if (typeof global.__douyinFetcher !== "function") {
-          return sendJSON(res, 501, { error: "抖音一键下载需在桌面应用(AI听记)中使用；当前是浏览器/PWA 模式，请改用「下载插件 + 设置里开启目录自动导入」。" });
-        }
-        const job = newJob(); job.status = "downloading"; job.percent = 2; job.stage = "正在打开抖音页面…";
+      /* 桌面 Electron 优先使用内置浏览器抓抖音；手机/PWA 没有内置浏览器时，
+         直接回退到 yt-dlp + cookies.txt / 浏览器 Cookie，手机只需粘贴链接即可。 */
+      if (/douyin\.com|iesdouyin\.com/i.test(cleanUrl) && typeof global.__douyinFetcher === "function") {
+        const job = newJob(); job.status = "downloading"; job.percent = 2; job.stage = "正在打开视频页面…";
         sendJSON(res, 200, { job: job.id });
         const onProg = (pct, note) => {
           if (typeof pct === "number") job.percent = Math.max(2, Math.min(99, pct));
@@ -728,7 +741,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log("");
-  console.log("  AI听记原型（真转写版）已启动");
+  console.log("  AI带你看视频（真转写版）已启动");
   console.log("  ➜  http://" + HOST + ":" + PORT + "（仅本机可访问）");
   console.log("  工具目录：" + getToolsDir());
   console.log("  下载目录：" + DL_DIR);

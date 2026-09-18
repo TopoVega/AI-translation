@@ -1,4 +1,4 @@
-# AI 听记 · 项目审查报告
+# AI带你看视频 · 项目审查报告
 
 > 审查日期：2026-09-17 · 审查范围：`web/`、`electron/`、`model/`、启动脚本、打包配置
 > 代码规模：`index.html` 1745 行（89KB）· `main.js` 644 行 · `server.js` 442 行 · `moss_api_server.py` 208 行
@@ -231,6 +231,31 @@ yt-dlp 下载的视频标题、以及模型输出的转写文本都**不完全�
 10. 纪要/待办/问答接可选 LLM（本地或云端），README 同步修正
 11. 补最小测试：转写分段偏移、时间戳解析、路径遍历防护
 12. 清理 `dist/`、`node_modules/` 的版本管理边界，补 CI（至少 lint + 语法检查）
+
+---
+
+## 需求收敛：AI带你看视频（2026-09-18）
+
+最终目标已明确：
+
+1. 手机粘贴链接，电脑上的 yt-dlp 下载视频并交给本机 MOSS GPU 转写；手机无需内置浏览器，可直接播放下载结果
+2. 家里通过局域网访问，外出通过 Tailscale 等私网访问；不直接裸暴露公网
+3. 正式名称：**AI带你看视频**
+
+已落地：
+- `START-LAN.bat`：局域网 / Tailscale 启动入口，要求 `AI_TINGJI_TOKEN`
+- PWA 手机窄屏布局：列表、导入链接、详情播放器、转写内容、设置弹窗均适配 `max-width: 768px`
+- 手机非 Electron 链接下载：抖音不再因没有内置浏览器直接 501，而是回退到 yt-dlp + cookies.txt / 浏览器 Cookie
+- `ALLOWED_ORIGINS` + 同源 Host 校验，避免恢复 CORS `*`
+- 页面可以无令牌打开设置页，API 与媒体接口仍强制令牌
+- 全部 UI / PWA / Electron loading / 打包产物已改名为「AI带你看视频」
+
+已验证：
+- `npm test`：16 项通过，0 失败
+- `npm run dist`：成功生成 `dist/win-unpacked/AI带你看视频.exe`
+- 移动 Origin + Token → 200；无令牌 API → 401；页面 → 200
+
+尚未完成：公网 HTTPS 反向代理（当前建议用 Tailscale），以及需要真实手机浏览器进行的视觉与触控验收。
 
 ---
 

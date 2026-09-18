@@ -670,7 +670,7 @@ function openBrowserWindow(url) {
   }
   browserWin = new BrowserWindow({
     width: 1200, height: 820, backgroundColor: '#ffffff',
-    title: 'AI听记 · 内置浏览器', autoHideMenuBar: false,
+    title: 'AI带你看视频 · 内置浏览器', autoHideMenuBar: false,
     webPreferences: { partition: BROWSER_PARTITION, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false }
   });
   attachSniffer();   /* 挂载媒体嗅探器（播放即截流） */

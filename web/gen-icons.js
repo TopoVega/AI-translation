@@ -1,5 +1,5 @@
 /**
- * 生成 AI听记 应用图标（Node 原生 PNG 编码，零依赖）
+ * 生成 AI带你看视频 应用图标（Node 原生 PNG 编码，零依赖）
  * 用法：node gen-icons.js
  * 产出：icons/icon-192.png  icons/icon-512.png
  */

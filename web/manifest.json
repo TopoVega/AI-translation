@@ -1,7 +1,7 @@
 {
-  "name": "AI听记 · 图文转写",
-  "short_name": "AI听记",
-  "description": "导入音视频，AI 真实转写 + 关键帧图文时间轴 + 纪要待办问答",
+  "name": "AI带你看视频 · 本地模型转写",
+  "short_name": "AI带你看视频",
+  "description": "粘贴视频链接或导入音视频，由电脑本地模型下载、转写并在手机查看", 
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -2,12 +2,12 @@
 """
 MOSS-Transcribe-Diarize  OpenAI 兼容 API 服务
 ================================================
-让 AI听记（或任何 OpenAI 兼容客户端）调用本地 MOSS 模型：
+让 AI带你看视频（或任何 OpenAI 兼容客户端）调用本地 MOSS 模型：
   转写 + 说话人分离 + 时间戳 一次性完成。
 
 启动：python moss_api_server.py --port 8000
 模型：./moss-model（ModelScope 下载），或 --model 指定 HF ID / 本地路径
-AI听记设置：baseURL = http://127.0.0.1:8000/v1 ，apiKey 留空即可
+AI带你看视频设置：baseURL = http://127.0.0.1:8000/v1 ，apiKey 留空即可
 """
 import argparse
 import logging

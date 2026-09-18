@@ -1,6 +1,6 @@
 /* ============ 数据 ============ */
 const docs = [];   /* 听记列表：仅保存用户导入的真实文件 */
-const srcMap = { ai:["src-ai","AI听记"], upload:["src-upload","上传文件"], live:["src-live","钉钉直播"] };
+const srcMap = { ai:["src-ai","AI带你看视频"], upload:["src-upload","上传文件"], live:["src-live","钉钉直播"] };
 const DEFAULT_CFG = { baseURL:"http://127.0.0.1:8000/v1", apiKey:"", model:"" };  /* 默认：本地大模型 */
 
 let curTranscript = [], curTotal = 0, curMedia = null;

@@ -1,7 +1,7 @@
 {
-  "name": "ai-translation",
+  "name": "ai-take-you-to-watch-videos",
   "version": "1.0.0",
-  "description": "AI 听记 - 本地优先的音视频转写桌面应用",
+  "description": "AI带你看视频 - 电脑本地模型驱动的音视频下载、转写与观看应用",
   "main": "electron/main.js",
   "author": "topol",
   "license": "MIT",
@@ -18,8 +18,8 @@
     "eslint": "^8.57.1"
   },
   "build": {
-    "appId": "com.local.ai-translation",
-    "productName": "AI听记",
+    "appId": "com.local.ai-take-you-to-watch-videos",
+    "productName": "AI带你看视频",
     "directories": {
       "output": "dist"
     },

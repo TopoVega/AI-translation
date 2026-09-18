@@ -1,4 +1,4 @@
-/* AI听记 · Service Worker：HTML 网络优先不缓存，静态资源缓存 */
+/* AI带你看视频 · Service Worker：HTML 网络优先不缓存，静态资源缓存 */
 const CACHE = "ai-tingji-v4";
 /* 注意：不缓存 / 和 index.html，确保每次刷新都拿到最新代码 */
 const ASSETS = ["/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png"];

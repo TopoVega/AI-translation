@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AI听记 · 高保真原型</title>
+<title>AI带你看视频 · 本地模型视频转写</title>
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#0089ff">
 <link rel="icon" type="image/png" href="/icons/icon-192.png">
@@ -364,6 +364,62 @@
   .proc-step { font-size:14px; font-weight:600; color:#2a2f36; }
   .proc-hint { font-size:12px; color:#9aa0a8; margin-top:8px; line-height:1.6; }
   .proc-elapsed { display:inline-block; margin-top:14px; font-size:12px; color:#0089ff; background:#e6f2ff; padding:4px 12px; border-radius:12px; font-variant-numeric:tabular-nums; }
+
+  /* ===== 手机端：列表单栏 + 详情上下布局 ===== */
+  @media (max-width: 768px) {
+    body { font-size:13px; overflow-x:hidden; }
+    .topbar { height:52px; padding:0 12px; gap:8px; }
+    .logo { font-size:15px; gap:7px; white-space:nowrap; }
+    .logo-mark { width:28px; height:28px; border-radius:7px; }
+    .logo-badge, .search-wrap, .benefit-btn, .avatar { display:none; }
+    .top-actions { gap:4px; }
+    .gear-btn { width:36px; height:36px; }
+    .layout { display:block; height:auto; min-height:calc(100vh - 52px); }
+    .sidebar { width:100%; padding:12px; border-right:none; border-bottom:1px solid #e8eaed; overflow:visible; }
+    .sidebar .side-title, .sidebar .tpl-grid, .sidebar #btnNewFolder { display:none; }
+    .sidebar .btn-record { height:42px; width:100%; }
+    .sidebar .side-row { display:flex; margin-top:8px; }
+    .sidebar #btnBuiltInBrowser { display:none !important; }
+    .main { min-height:calc(100vh - 160px); overflow:visible; }
+    .filter-bar { padding:10px 12px 0; gap:6px; overflow-x:auto; }
+    .tabs { flex-shrink:0; }
+    .tab { padding:8px 12px; font-size:13px; }
+    .select-wrap { margin-left:auto; flex-shrink:0; }
+    .select-box { white-space:nowrap; }
+    .list-scroll { padding:0 12px 18px; overflow-x:hidden; }
+    table.list { display:block; box-shadow:none; }
+    table.list thead { display:none; }
+    table.list tbody, table.list tr { display:block; width:100%; }
+    table.list tr { position:relative; padding:13px 8px; border-bottom:1px solid #eef0f2; }
+    table.list td { display:none; padding:0; border:0; }
+    table.list td:first-child { display:block; padding-right:60px; }
+    table.list td:last-child { display:flex; position:absolute; right:8px; top:18px; gap:8px; }
+    table.list td:last-child .row-act { opacity:1; font-size:11px; }
+    .doc-name { font-size:14px; }
+    .doc-desc { max-width:100%; margin-top:4px; }
+    .folder-grid { gap:8px; padding-top:10px; }
+    .folder-card { width:calc(50% - 4px); padding:12px; }
+    .detail { height:auto; min-height:100vh; overflow:visible; }
+    .d-body { display:block; overflow:visible; }
+    .media-col { padding:12px; }
+    .media-head { margin-bottom:8px; }
+    .d-title { font-size:14px; }
+    .player-card { padding:12px; gap:10px; border-radius:10px; }
+    .play-btn { width:44px; height:44px; }
+    .wavebars { gap:2px; }
+    .wavebar { width:2px; }
+    .p-time { font-size:10px; }
+    .content-col { border-left:none; border-top:1px solid #eef0f2; min-height:420px; }
+    .d-tabs { padding:8px 10px; overflow-x:auto; }
+    .d-tab { white-space:nowrap; padding:8px 12px; }
+    .pane { padding:12px; }
+    .frame-card { max-width:100%; }
+    .modal { width:calc(100vw - 24px) !important; max-height:88vh; overflow-y:auto; }
+    .m-head { padding:14px 16px; }
+    .modal > div[style*="padding"] { padding-left:16px !important; padding-right:16px !important; }
+    .cfg-row input, .cfg-row select { font-size:16px; }
+    #maskUrl .cfg-row input { font-size:16px; }
+  }
 </style>
 </head>
 <body>
@@ -374,8 +430,8 @@
     <div class="logo-mark">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
     </div>
-    AI听记
-    <span class="logo-badge">闪记全新升级</span>
+    AI带你看视频
+    <span class="logo-badge">电脑本地模型</span>
   </div>
   <div class="search-wrap">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -532,8 +588,10 @@
         · <b>硅基流动</b> SenseVoiceSmall（免费，需填 API Key）<br>
         · <b>OpenAI</b> whisper-1 / gpt-4o-transcribe（需填 API Key）<br>
         Key 仅保存在本机浏览器，通过本地代理转发，不会上传到其他地方。<br>
-        <b>视频也可转写</b>：会自动在本地提取音轨、压缩为 16kHz 音频并分段上传，
-        大视频（1小时+）同样支持，不会上传视频画面。
+        <b>视频也可转写</b>：电脑服务会提取音轨、压缩为 16kHz 音频并分段上传，
+        大视频（1小时+）同样支持，不会上传视频画面。<br>
+        <b>手机端粘贴链接</b>：由电脑上的 yt-dlp 下载视频，手机无需内置浏览器；下载完成后自动转写并可直接播放。
+        抖音等需要登录的网站，请把 cookies.txt 放到项目根目录或 tools/ 目录。
         未配置时导入文件将使用演示数据。
       </div>
       <div style="height:1px;background:#eef0f3;margin:20px 0 4px"></div>
