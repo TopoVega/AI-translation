@@ -257,6 +257,28 @@ yt-dlp 下载的视频标题、以及模型输出的转写文本都**不完全�
 
 尚未完成：公网 HTTPS 反向代理（当前建议用 Tailscale），以及需要真实手机浏览器进行的视觉与触控验收。
 
+## Android App 第一阶段（2026-09-18）
+
+已新增 `mobile/` Capacitor Android 工程：
+
+- 正式 App 名称：AI带你看视频
+- 包名：`com.local.ai.take.you.to.watch.videos`
+- 原生依赖：`@capacitor/filesystem` + `@capacitor/preferences`
+- 视频缓存：Android App 使用 App 私有 `videos/` 目录，不依赖 IndexedDB
+- 缓存管理：设置中支持删除当前缓存、清理全部缓存；保留转写文本和关键帧，不影响电脑端视频库
+- 桌面/PWA：继续安全回退到 IndexedDB
+
+已验证 `cap add android`、`cap copy android`、`cap sync android` 成功；`npm test` 16/16 通过。
+当前本机没有 Java/JAVA_HOME、Android SDK、adb，因此只生成了可构建源码工程，尚未生成 APK。安装 Android Studio/JDK 后执行：
+
+```bash
+cd mobile
+npm install
+npx cap sync android
+android\\gradlew.bat assembleDebug
+```
+
+
 > 重要：`START-LAN.bat` 会将 Web 服务绑定到 `0.0.0.0`，仅用于家庭局域网 / Tailscale 私网。
 > 必须设置 `AI_TINGJI_TOKEN`；不要在路由器上直接映射 3210 到公网。
 
