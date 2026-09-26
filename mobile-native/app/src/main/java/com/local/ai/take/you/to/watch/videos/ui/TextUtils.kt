@@ -92,11 +92,34 @@ fun keywords(text: String, n: Int): List<String> {
 fun aiAnswer(q: String, fullText: String): String {
     if (fullText.isEmpty()) return "暂无转写内容，等电脑转写完成后再来提问。"
     val sents = splitSents(fullText)
-    if (listOf("总结", "要点", "摘要", "讲了什么", "什么").any { q.contains(it) }) {
+    /* 不拿"什么"当总结信号：像"交越失真是什么"这种局部问题会被误判成整片摘要 */
+    if (listOf("总结", "要点", "摘要", "讲了什么").any { q.contains(it) }) {
         return "本篇要点：\n" + sents.take(5).joinToString("\n") { "· $it" }
     }
     val keys = Regex("[\\u4e00-\\u9fa5]{2,3}").findAll(q).map { it.value }.toList().take(5)
     val hits = sents.filter { s -> keys.any { s.contains(it) } }.take(3)
     return if (hits.isNotEmpty()) "根据转写原文找到相关内容：\n" + hits.joinToString("\n") { "· $it" }
     else "未在转写原文中找到直接相关内容（当前为本地关键词检索）。"
+}
+
+/* ---------- AI 引用 ----------
+   模型偶尔会编一个时间戳。电脑端吸附不上真实段起点时会保留文字但不写进 cites，
+   所以这里只允许 cites 里的秒数变成可点击的跳转——点了会跳到无关内容的链接，不如不给。 */
+data class CiteSeg(val text: String, val seekSec: Int?)
+
+private val CITE_RE = Regex("\\[(\\d{1,2}):(\\d{2})(?::(\\d{2}))?]")
+
+fun splitCites(text: String, allowed: Set<Int>): List<CiteSeg> {
+    val out = ArrayList<CiteSeg>()
+    var last = 0
+    for (m in CITE_RE.findAll(text)) {
+        if (m.range.first > last) out.add(CiteSeg(text.substring(last, m.range.first), null))
+        val g = m.groupValues
+        val sec = if (g[3].isNotEmpty()) g[1].toInt() * 3600 + g[2].toInt() * 60 + g[3].toInt()
+        else g[1].toInt() * 60 + g[2].toInt()
+        out.add(CiteSeg(g[0], if (sec in allowed) sec else null))
+        last = m.range.last + 1
+    }
+    if (last < text.length) out.add(CiteSeg(text.substring(last), null))
+    return out
 }

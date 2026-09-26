@@ -2,6 +2,7 @@ package com.local.ai.take.you.to.watch.videos.net
 
 import android.net.Uri
 import com.local.ai.take.you.to.watch.videos.data.Prefs
+import com.local.ai.take.you.to.watch.videos.data.Segment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -45,6 +46,12 @@ class Api(private val prefs: Prefs) {
         .readTimeout(900, TimeUnit.MILLISECONDS)
         .build()
 
+    /* 大模型走公网，一次纪要生成可能几十秒；复用 client 的 20 秒读超时会把好端端的请求掐掉，
+       表现为"生成失败"而电脑上其实还在跑、钱也照扣。单独给一条长连接预算。 */
+    private val llm: OkHttpClient = client.newBuilder()
+        .readTimeout(180, TimeUnit.SECONDS)
+        .build()
+
     fun base(): String = prefs.serverAddr
     fun requireBase(): String = base().ifEmpty { throw IOException("尚未连接电脑，请先在设置里连接") }
 
@@ -71,11 +78,11 @@ class Api(private val prefs: Prefs) {
         } catch (e: Exception) { null }
     }
 
-    private suspend fun postJson(u: String, body: JSONObject): Pair<Int, JSONObject> = withContext(Dispatchers.IO) {
+    private suspend fun postJson(u: String, body: JSONObject, http: OkHttpClient = client): Pair<Int, JSONObject> = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(u)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .build()
-        client.newCall(req).execute().use { r ->
+        http.newCall(req).execute().use { r ->
             val txt = r.body?.string() ?: "{}"
             val j = try { JSONObject(txt) } catch (e: Exception) { JSONObject().put("error", txt.take(200)) }
             r.code to j
@@ -224,6 +231,50 @@ class Api(private val prefs: Prefs) {
 
     suspend fun cancelJob(job: String) {
         try { postJson(url("/api/jobs/cancel"), JSONObject().put("job", job)) } catch (_: Exception) {}
+    }
+
+    /* ---------- AI 纪要与问答 ----------
+       Key 只驻留在电脑上，手机拿不到也不需要拿到；这里只管发问题和本地转写文本。 */
+    suspend fun aiStatus(): JSONObject? = getJson(client, url("/api/ai/status"))
+
+    private fun segArray(segments: List<Segment>): org.json.JSONArray = org.json.JSONArray().apply {
+        segments.forEach { put(JSONObject().put("start", it.start).put("end", it.end).put("text", it.text)) }
+    }
+
+    /* 返回体要么直接带纪要，要么带 job（长文本走电脑侧异步 map-reduce） */
+    suspend fun aiMinutes(transcript: String, durationSec: Long, segments: List<Segment>, force: Boolean): JSONObject {
+        val body = JSONObject()
+            .put("transcript", transcript).put("durationSec", durationSec)
+            .put("segments", segArray(segments))
+        if (force) body.put("force", true)
+        val (code, j) = postJson(url("/api/ai/minutes"), body, llm)
+        if (code != 200) throw IOException(j.optString("error", "HTTP $code"))
+        return j
+    }
+
+    suspend fun aiMinutesStatus(job: String): JSONObject? =
+        getJson(client, url("/api/ai/minutes/status?job=") + Uri.encode(job))
+
+    suspend fun aiAsk(
+        question: String, transcript: String, durationSec: Long,
+        segments: List<Segment>, minutesJson: String,
+        history: List<Pair<String, String>>
+    ): JSONObject {
+        val body = JSONObject()
+            .put("question", question).put("transcript", transcript).put("durationSec", durationSec)
+            .put("segments", segArray(segments))
+        if (minutesJson.isNotEmpty()) {
+            /* 全局问题服务端优先用纪要当上下文，省一大截 token */
+            try { body.put("minutes", JSONObject(minutesJson)) } catch (_: Exception) {}
+        }
+        if (history.isNotEmpty()) {
+            body.put("history", org.json.JSONArray().apply {
+                history.forEach { (role, text) -> put(JSONObject().put("role", role).put("text", text)) }
+            })
+        }
+        val (code, j) = postJson(url("/api/ai/ask"), body, llm)
+        if (code != 200) throw IOException(j.optString("error", "HTTP $code"))
+        return j
     }
 
     /* ---------- 媒体下载到手机本地 ---------- */

@@ -455,6 +455,27 @@ function notBoundOnLan(ip) {
     check('局域网不得改 AI 配置 → 403（免令牌网段也不能换掉你的账号）', lanCfg.status === 403, String(lanCfg.status));
     const lanTest = await fetch(`http://${ip}:${PORT}/api/ai/test`, { method: 'POST' });
     check('局域网不得发起连接测试 → 403', lanTest.status === 403, String(lanTest.status));
+
+    /* 上面两条守住了写入口，这三条要保证手机真的能用：App 只调 status/minutes/ask */
+    const lanStatus = await (await fetch(`http://${ip}:${PORT}/api/ai/status`)).json();
+    check('手机可读 /api/ai/status 判断能不能用 AI，且拿不到 Key',
+      lanStatus.enabled === true && lanStatus.hasKey === true && !('key' in lanStatus), JSON.stringify(lanStatus).slice(0, 70));
+    await llmCtl('fenced');
+    const lanMin = await fetch(`http://${ip}:${PORT}/api/ai/minutes`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody(),
+    });
+    const lanMinJ = await lanMin.json();
+    check('手机可生成纪要（长文本会返回 job，短文本直接出结果）',
+      lanMin.status === 200 && (lanMinJ.async === true || (lanMinJ.points || []).length === 3), `${lanMin.status} ${JSON.stringify(lanMinJ).slice(0, 60)}`);
+    await llmCtl('qa');
+    const lanAsk = await fetch(`http://${ip}:${PORT}/api/ai/ask`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: '交越失真怎么解决', transcript: TR, segments: segs, durationSec: 120 }),
+    });
+    const lanAskJ = await lanAsk.json();
+    check('手机可问答，且引用同样被校正到真实段起点',
+      lanAsk.status === 200 && /\[00:20\]/.test(lanAskJ.answer || '') && lanAskJ.cites[0].at === 20,
+      `${lanAsk.status} ${JSON.stringify(lanAskJ).slice(0, 70)}`);
   }
 
   srv.kill(); llmSrv.close();

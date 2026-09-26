@@ -27,6 +27,8 @@ data class Record(
     var frames: MutableList<Long> = mutableListOf(),       // 关键帧时间戳（秒），文件在 filesDir/frames/<id>/
     var transcript: MutableList<Segment> = mutableListOf(),
     var fullText: String = "",
+    var minutesJson: String = "",     // 电脑端大模型生成的纪要原文（空 = 还没生成）
+    var aiModel: String = "",         // 记要是哪个模型写的，换模型后 UI 上要能看出来
     var dlJobId: String = "",       // 下载任务
     var jobId: String = "",         // 转写任务
     var state: String = St.DOWNLOADING,
@@ -55,6 +57,32 @@ object St {
     const val DONE = "done"
     const val ERROR = "error"
     const val ABORTED = "aborted"
+}
+
+/* ---------- 电脑端大模型返回的纪要 ----------
+   字段与 web/ai.js 的 normalizeMinutes 一一对应；服务端已经把不可信的时间戳段落丢掉了，
+   这里只负责读，不再二次校验。 */
+data class AiSection(val at: Int = 0, val heading: String = "", val text: String = "")
+
+data class AiMinutes(
+    val title: String = "",
+    val summary: String = "",
+    val points: List<String> = emptyList(),
+    val keywords: List<String> = emptyList(),
+    val sections: List<AiSection> = emptyList()
+) {
+    fun isEmpty() = title.isEmpty() && summary.isEmpty() && points.isEmpty() && sections.isEmpty()
+}
+
+object Ai {
+    /* 老版本记录没有 minutesJson，或模型中途改了返回结构：解析不出来就当作没有，
+       绝不让详情页因为一段脏 JSON 崩掉。 */
+    fun parseMinutes(raw: String): AiMinutes? {
+        if (raw.isBlank()) return null
+        return try {
+            Gson().fromJson(raw, AiMinutes::class.java)?.takeIf { !it.isEmpty() }
+        } catch (e: Exception) { null }
+    }
 }
 
 object Json {

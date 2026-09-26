@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
@@ -70,12 +71,26 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.local.ai.take.you.to.watch.videos.App
+import com.local.ai.take.you.to.watch.videos.data.Ai
 import com.local.ai.take.you.to.watch.videos.data.Record
 import com.local.ai.take.you.to.watch.videos.data.St
 import com.local.ai.take.you.to.watch.videos.media.decodeSampled
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
 
 private val COL_ERR = Color(0xFFDC2626)
+private val COL_LINK = Color(0xFF0089FF)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -152,8 +167,8 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
             }
             when (tab) {
                 0 -> TranscriptPane(r, player, posSec, searching, kw) { kw = it }
-                1 -> MinutesPane(r)
-                else -> QAPane(r)
+                1 -> MinutesPane(r, player)
+                else -> QAPane(r, player)
             }
         }
     }
@@ -414,14 +429,106 @@ private fun EmptyBody(icon: String, text: String) {
     }
 }
 
+/* ---------- AI 引用文本 ----------
+   服务端吸附不上真实段起点时会保留文字但不写进允许集合，这里就一律不给链接：
+   一个点了会跳到无关内容的蓝色方块，比没有链接更坏。 */
+@Composable
+private fun CiteText(
+    text: String,
+    allowed: Set<Int>,
+    onSeek: (Int) -> Unit,
+    fontSize: TextUnit = 14.sp,
+    lineHeight: TextUnit = 21.sp,
+    color: Color = MaterialTheme.colorScheme.onSurface
+) {
+    val annotated = remember(text, allowed, color, fontSize, lineHeight) {
+        buildAnnotatedString {
+            splitCites(text, allowed).forEach { seg ->
+                val sec = seg.seekSec
+                if (sec == null) append(seg.text)
+                else {
+                    pushStringAnnotation(tag = "seek", annotation = sec.toString())
+                    withStyle(SpanStyle(color = COL_LINK)) { append(seg.text) }
+                    pop()
+                }
+            }
+        }
+    }
+    /* 字号与行高属于段落样式（这个版本的 SpanStyle 不接 lineHeight） */
+    ClickableText(
+        annotated,
+        style = TextStyle(fontSize = fontSize, lineHeight = lineHeight, color = color),
+        onClick = { off ->
+            annotated.getStringAnnotations("seek", off, off).firstOrNull()?.let { onSeek(it.item.toInt()) }
+        }
+    )
+}
+
 /* ---------- AI 纪要 ---------- */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun MinutesPane(r: Record) {
+private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
     if (r.fullText.isEmpty()) {
         EmptyBody("📋", "转写完成后，这里会生成内容纪要")
         return
     }
+    val app = App.get
+    val cs = rememberCoroutineScope()
+    var aiOn by remember { mutableStateOf(false) }
+    var cfgModel by remember { mutableStateOf("") }
+    var busy by remember(r.id) { mutableStateOf(false) }
+    var pct by remember(r.id) { mutableStateOf(0) }
+    var stage by remember(r.id) { mutableStateOf("") }
+    var err by remember(r.id) { mutableStateOf("") }
+    val mins = remember(r.minutesJson) { Ai.parseMinutes(r.minutesJson) }
+    val seekTo: (Int) -> Unit = { sec -> player.value?.seekTo(sec * 1000L) }
+
+    LaunchedEffect(r.id) {
+        app.api.aiStatus()?.let {
+            aiOn = it.optBoolean("enabled")
+            cfgModel = it.optString("model")
+        }
+    }
+
+    fun persist(j: JSONObject) {
+        app.store.update(r.id) {
+            it.minutesJson = j.toString()
+            it.aiModel = j.optString("model", cfgModel)
+        }
+    }
+
+    fun generate(force: Boolean) {
+        busy = true; err = ""; pct = 0; stage = ""
+        cs.launch {
+            try {
+                val j = app.api.aiMinutes(r.fullText, r.duration, r.transcript.toList(), force)
+                val jobId = j.optString("job")
+                if (j.optBoolean("async") && jobId.isNotEmpty()) {
+                    /* 长文本在电脑上跑 map-reduce，手机只轮询真实百分比 */
+                    while (isActive) {
+                        delay(1200)
+                        val s = app.api.aiMinutesStatus(jobId) ?: continue
+                        pct = s.optInt("percent"); stage = s.optString("stage")
+                        when (s.optString("status")) {
+                            "done" -> {
+                                val res = s.optJSONObject("result")
+                                if (res != null) persist(res) else err = "服务端没带回纪要"
+                                break
+                            }
+                            "error" -> { err = s.optString("error", "生成失败"); break }
+                        }
+                    }
+                } else persist(j)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                err = e.message ?: "生成失败"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     val sents = remember(r.fullText) { splitSents(r.fullText) }
     val kws = remember(r.fullText) { keywords(r.fullText, 10) }
     LazyColumn(
@@ -429,38 +536,143 @@ private fun MinutesPane(r: Record) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text("📋 内容纪要", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Spacer(Modifier.height(10.dp))
-                    SectionLabel("摘要")
-                    Text(
-                        (sents.take(4).joinToString("。").ifEmpty { "（内容过短）" }) + "。",
-                        fontSize = 14.sp, lineHeight = 22.sp, modifier = Modifier.padding(top = 4.dp)
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    SectionLabel("全文概览")
-                    Text("共 ${sents.size} 个句子 · ${r.fullText.length} 字 · ${r.transcript.size} 段转写", fontSize = 14.sp)
-                    if (kws.isNotEmpty()) {
-                        Spacer(Modifier.height(10.dp))
-                        SectionLabel("关键词")
-                        FlowRow(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                            kws.forEach { k ->
-                                Box(
-                                    Modifier.padding(end = 6.dp, bottom = 6.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(MaterialTheme.colorScheme.primaryContainer)
-                                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                                ) { Text("# $k", fontSize = 13.sp) }
+        if (mins != null) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        if (mins.title.isNotEmpty()) {
+                            Text(mins.title, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                            Spacer(Modifier.height(10.dp))
+                        } else {
+                            Text("✨ AI 纪要", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        if (mins.summary.isNotEmpty()) {
+                            SectionLabel("摘要")
+                            CiteText(mins.summary, emptySet(), seekTo, 14.sp, 22.sp)
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        if (mins.points.isNotEmpty()) {
+                            SectionLabel("要点")
+                            mins.points.forEach { p ->
+                                Row(Modifier.padding(top = 4.dp)) {
+                                    Text("· ", fontSize = 14.sp)
+                                    CiteText(p, emptySet(), seekTo)
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        if (mins.sections.isNotEmpty()) {
+                            SectionLabel("时间轴")
+                            mins.sections.forEach { s ->
+                                Row(
+                                    Modifier.padding(top = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        fmtClock(s.at.toDouble()),
+                                        fontSize = 13.sp, color = COL_LINK, fontWeight = FontWeight.Medium,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                            .clickable { seekTo(s.at) }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        if (s.heading.isNotEmpty()) Text(s.heading, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        if (s.text.isNotEmpty()) Text(s.text, fontSize = 13.sp, lineHeight = 20.sp)
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        if (mins.keywords.isNotEmpty()) {
+                            FlowRow(Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                                mins.keywords.forEach { k ->
+                                    Box(
+                                        Modifier.padding(end = 6.dp, bottom = 6.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer)
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    ) { Text("# $k", fontSize = 13.sp) }
+                                }
                             }
                         }
+                        Text(
+                            "由电脑端 ${r.aiModel.ifEmpty { cfgModel }.ifEmpty { "大模型" }} 生成，" +
+                                "可能不准确；点时间轴可跳到转写处核对。",
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.outline,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
+                            OutlinedButton(onClick = { generate(true) }, enabled = !busy) {
+                                Text(if (busy) "生成中…" else "重新生成", fontSize = 13.sp)
+                            }
+                        }
+                        if (err.isNotEmpty()) Text(err, fontSize = 12.sp, color = COL_ERR, modifier = Modifier.padding(top = 6.dp))
                     }
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "纪要由本地算法基于真实转写文本生成",
-                        fontSize = 11.sp, color = MaterialTheme.colorScheme.outline
-                    )
+                }
+            }
+        } else {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(if (aiOn) "✨ AI 纪要" else "内容纪要", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Spacer(Modifier.height(10.dp))
+                        if (aiOn) {
+                            if (busy) {
+                                if (pct > 0) {
+                                    LinearProgressIndicator(
+                                        progress = pct / 100f,
+                                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(3.dp))
+                                    )
+                                } else CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text(
+                                    "电脑上正在整篇归纳" + stage + "：" + pct + "%",
+                                    fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp)
+                                )
+                            } else {
+                                Text("转写已完成，可以让大模型通读全文出摘要、要点和时间轴。", fontSize = 13.sp)
+                                Spacer(Modifier.height(10.dp))
+                                Button(onClick = { generate(false) }) { Text("生成 AI 纪要", fontSize = 14.sp) }
+                            }
+                            if (err.isNotEmpty()) Text(err, fontSize = 12.sp, color = COL_ERR, modifier = Modifier.padding(top = 6.dp))
+                            Spacer(Modifier.height(12.dp))
+                        } else {
+                            Text(
+                                "在电脑端「设置 → AI 能力」里填好模型地址与 Key，这里就能生成真实纪要。下面是本地算法摘出来的结果。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.outline, lineHeight = 18.sp
+                            )
+                            Spacer(Modifier.height(12.dp))
+                        }
+                        SectionLabel("摘要")
+                        Text(
+                            (sents.take(4).joinToString("。").ifEmpty { "（内容过短）" }) + "。",
+                            fontSize = 14.sp, lineHeight = 22.sp, modifier = Modifier.padding(top = 4.dp)
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        SectionLabel("全文概览")
+                        Text("共 ${sents.size} 个句子 · ${r.fullText.length} 字 · ${r.transcript.size} 段转写", fontSize = 14.sp)
+                        if (kws.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            SectionLabel("关键词")
+                            FlowRow(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                                kws.forEach { k ->
+                                    Box(
+                                        Modifier.padding(end = 6.dp, bottom = 6.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer)
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    ) { Text("# $k", fontSize = 13.sp) }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "这一段由本地算法基于真实转写文本生成",
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.outline
+                        )
+                    }
                 }
             }
         }
@@ -473,10 +685,52 @@ private fun SectionLabel(t: String) {
 }
 
 /* ---------- AI 问答 ---------- */
+private data class QMsg(val role: String, val text: String, val cites: Set<Int> = emptySet(), val byAI: Boolean = false)
+
 @Composable
-private fun QAPane(r: Record) {
-    val qa = remember { mutableStateListOf("ai" to "我是本条记录的 AI 助手，可以帮你总结要点、查找原文（基于转写文本本地检索）。") }
+private fun QAPane(r: Record, player: MutableState<ExoPlayer?>) {
+    val app = App.get
+    val cs = rememberCoroutineScope()
+    var aiOn by remember { mutableStateOf(false) }
+    var pending by remember(r.id) { mutableStateOf(false) }
+    val qa = remember(r.id) {
+        mutableStateListOf(QMsg("ai", "我是本条记录的 AI 助手，可以帮你总结要点、按原文找依据。"))
+    }
     var input by remember { mutableStateOf("") }
+    val seekTo: (Int) -> Unit = { sec -> player.value?.seekTo(sec * 1000L) }
+
+    LaunchedEffect(r.id) {
+        app.api.aiStatus()?.let { aiOn = it.optBoolean("enabled") }
+    }
+
+    fun answer(q: String) {
+        if (q.isBlank() || pending) return
+        val hist = qa.takeLast(5).map { it.role to it.text }
+        qa.add(QMsg("user", q))
+        val at = qa.size
+        qa.add(QMsg("ai", if (aiOn) "…" else ""))
+        pending = true
+        cs.launch {
+            fun put(m: QMsg) { if (at < qa.size) qa[at] = m }
+            if (!aiOn) {
+                delay(60)
+                put(QMsg("ai", aiAnswer(q, r.fullText)))
+                pending = false
+                return@launch
+            }
+            try {
+                val j = app.api.aiAsk(q, r.fullText, r.duration, r.transcript.toList(), r.minutesJson, hist)
+                val cites = HashSet<Int>()
+                j.optJSONArray("cites")?.let { arr -> for (i in 0 until arr.length()) cites.add(arr.getJSONObject(i).optInt("at")) }
+                put(QMsg("ai", j.optString("answer"), cites, true))
+            } catch (e: Exception) {
+                /* 大模型这条路走不通就退回本地检索，但要说清是哪条路，别把本地结果冒充 AI */
+                put(QMsg("ai", "AI 问答失败：" + (e.message ?: "未知错误") + "\n（下面改用本地关键词检索）\n" + aiAnswer(q, r.fullText), emptySet(), false))
+            } finally {
+                pending = false
+            }
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
         LazyColumn(
@@ -484,8 +738,8 @@ private fun QAPane(r: Record) {
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            itemsIndexed(qa) { _, (role, text) ->
-                val isUser = role == "user"
+            itemsIndexed(qa) { _, m ->
+                val isUser = m.role == "user"
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
@@ -500,10 +754,19 @@ private fun QAPane(r: Record) {
                             )
                             .padding(horizontal = 13.dp, vertical = 9.dp)
                     ) {
-                        Text(
-                            text, fontSize = 14.sp, lineHeight = 21.sp,
-                            color = if (isUser) Color.White else MaterialTheme.colorScheme.onSurface
-                        )
+                        if (isUser) {
+                            Text(m.text, fontSize = 14.sp, lineHeight = 21.sp, color = Color.White)
+                        } else if (m.cites.isNotEmpty()) {
+                            CiteText(m.text, m.cites, seekTo)
+                        } else {
+                            Text(
+                                m.text, fontSize = 14.sp, lineHeight = 21.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (!isUser && m.byAI) {
+                            Text("依据转写原文，AI 生成", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline)
+                        }
                     }
                 }
             }
@@ -517,10 +780,7 @@ private fun QAPane(r: Record) {
                     Modifier
                         .clip(RoundedCornerShape(50))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .clickable {
-                            qa.add("user" to chip)
-                            qa.add("ai" to aiAnswer(chip, r.fullText))
-                        }
+                        .clickable(enabled = !pending) { answer(chip) }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) { Text(chip, fontSize = 13.sp) }
             }
@@ -534,17 +794,17 @@ private fun QAPane(r: Record) {
                 value = input,
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("向 AI 提问（基于转写原文检索）") },
+                placeholder = { Text(if (aiOn) "向 AI 提问（依据转写原文回答）" else "提问（本地关键词检索）") },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp)
             )
             FilledIconButton(onClick = {
-                if (input.isNotBlank()) {
-                    qa.add("user" to input.trim())
-                    qa.add("ai" to aiAnswer(input.trim(), r.fullText))
+                val q = input.trim()
+                if (q.isNotEmpty() && !pending) {
                     input = ""
+                    answer(q)
                 }
-            }) { Text("➤") }
+            }, enabled = !pending) { Text(if (pending) "…" else "➤") }
         }
     }
 }
