@@ -11,6 +11,9 @@ node_modules/
 dist/
 dist.bak.*/
 electron-builder.generated.json
+# 安装包由 gradle/AS 现场产出，几十兆一份，不入库
+*.apk
+*.aab
 
 # ---------- 模型权重（1.8GB，需单独下载） ----------
 model/moss-model/
@@ -26,6 +29,11 @@ tools/*.exe
 web/watch.json
 capture_debug.log
 model/moss_server.log
+.lan-token.txt
+# 大模型 API Key：只驻留本机，绝不下发手机、绝不入库
+.llm-config.json
+# AI 结果缓存与用量计数（含转写文本摘要，不入库）
+.ai-state.json
 
 # ---------- 系统 ----------
 .DS_Store

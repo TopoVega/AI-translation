@@ -7,6 +7,21 @@
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#0089ff">
 <link rel="icon" type="image/png" href="/icons/icon-192.png">
+<script>
+/* 手机访问桌面版页面时跳转到移动端专属界面；
+   在移动端设置里点「使用桌面版界面」会写入 aiDesktopMode=1 跳过本守卫 */
+(function(){
+  try {
+    if (localStorage.getItem("aiDesktopMode") === "1") return;
+    var native = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+    var touch = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+    var narrow = window.matchMedia && window.matchMedia("(max-width: 768px)").matches;
+    if (native || (touch && narrow)) location.replace("mobile.html");
+  } catch(e){}
+})();
+</script>
+<script src="/jsQR.js"></script>
+<script src="/qrcode-generator.js"></script>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; }
   body {
@@ -316,6 +331,22 @@
   .gear-btn:hover { background:#e6f2ff; color:#0089ff; }
   .gear-btn.on { background:#eef7ee; color:#28a745; }
 
+  /* 模型状态灯：本机模型服务在浏览器模式下没有任何可见状态，加载失败要等到第一次转写才暴雷 */
+  .model-chip {
+    display:flex; align-items:center; gap:6px; height:28px; padding:0 11px;
+    font-size:12px; font-family:inherit; color:#5b6169;
+    background:#fff; border:1px solid #e5e7eb; border-radius:14px; cursor:pointer;
+    white-space:nowrap;
+  }
+  .model-chip .dot { width:8px; height:8px; border-radius:50%; background:#c3c9d0; flex:none; }
+  .model-chip.ok  { color:#28a745; background:#f3faf4; border-color:#cfe8d4; }
+  .model-chip.ok .dot  { background:#28a745; }
+  .model-chip.busy { color:#0089ff; background:#f0f7ff; border-color:#cfe2f7; }
+  .model-chip.busy .dot { background:#0089ff; animation:modelPulse 1.2s ease-in-out infinite; }
+  .model-chip.bad { color:#d9480f; background:#fff4f0; border-color:#f3c9bd; }
+  .model-chip.bad .dot { background:#d9480f; }
+  @keyframes modelPulse { 0%,100% { opacity:1; } 50% { opacity:.3; } }
+
   .cfg-row { margin-bottom:14px; }
   .cfg-row label { display:block; font-size:12.5px; color:#5b6169; margin-bottom:6px; font-weight:500; }
   .cfg-row input {
@@ -438,6 +469,9 @@
     <input class="search-input" id="globalSearch" placeholder="搜索听记内容、标题、发言人…">
   </div>
       <div class="top-actions">
+        <button class="model-chip" id="modelChip" onclick="openSettings()" title="本机模型服务状态">
+          <i class="dot"></i><span id="modelChipText">模型检测中</span>
+        </button>
         <button class="benefit-btn" onclick="toast('会员权益：高级会员 ¥59/人/月 · 旗舰会员 ¥119/人/月')">我的权益</button>
         <button class="gear-btn" id="gearBtn" onclick="openSettings()" title="转写接口设置">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -577,6 +611,44 @@
         <label>模型名称</label>
         <input id="cfgModel" placeholder="本地服务留空即可">
       </div>
+      <div class="cfg-row" id="srvAddrRow" style="display:none">
+        <label>电脑服务器地址（一般不用填，进入 App 自动连接）</label>
+        <button class="btn-cancel" style="width:auto;padding:0 18px;margin-bottom:8px" onclick="connectToServer(true)">自动寻找电脑</button>
+        <button class="btn-cancel" style="width:auto;padding:0 18px;margin-bottom:8px;background:#22c55e;color:#fff" onclick="scanQrAndConnect()">扫码配对（对准电脑屏幕）</button>
+        <input id="cfgServerAddr" placeholder="http://192.168.x.x:3210（手动兜底用）">
+        <button class="btn-cancel" style="width:auto;padding:0 18px;margin-top:8px" onclick="testServerAddr()">测试连接</button>
+        <div id="srvScanLog" style="font-size:12px;color:#666;margin-top:8px;white-space:pre-line;background:rgba(0,0,0,.04);border:1px solid rgba(0,0,0,.06);border-radius:8px;padding:8px 10px;max-height:180px;overflow:auto">（连接日志：点「自动寻找电脑」后这里会逐步显示过程和结果）</div>
+      </div>
+      <div class="cfg-row" id="lanInfoRow" style="display:none">
+        <label>手机连接（以下信息抄到手机 App 的设置里）</label>
+        <div id="lanInfoBox" style="font-size:12px;line-height:1.9;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:10px 12px"></div>
+        <div style="margin-top:10px;text-align:center">
+          <div style="font-size:12px;color:#888;margin-bottom:6px">手机 App 扫码自动填入地址和令牌（免手动抄）</div>
+          <div id="lanQrBox" style="display:inline-block;padding:8px;background:#fff;border-radius:8px;border:1px solid #eee"></div>
+        </div>
+        <div style="margin-top:12px;padding-top:10px;border-top:1px dashed rgba(0,0,0,.12)">
+          <label style="display:block;font-size:12.5px;color:#5b6169;margin-bottom:6px;font-weight:500">手机端下载（电脑只是替手机跑腿）</label>
+          <div id="phoneCacheBox" style="font-size:12px;color:#666;line-height:1.7">检测中…</div>
+          <button class="btn-cancel" style="width:auto;padding:0 18px;margin-top:6px" onclick="clearPhoneCache()">清空手机端下载</button>
+        </div>
+      </div>
+      <div class="cfg-row" id="aiCfgRow">
+        <label>AI 纪要 / 问答（大模型接口，只在电脑本机保存，不下发手机）</label>
+        <input id="aiBase" placeholder="接口地址，例 https://open.bigmodel.cn/api/paas/v4">
+        <input id="aiKey" type="password" placeholder="API Key" autocomplete="off">
+        <input id="aiModel" placeholder="模型名，例 glm-4-air">
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+          <input id="aiPriceIn" placeholder="输入单价 ¥/百万token" style="flex:1;min-width:150px">
+          <input id="aiPriceOut" placeholder="输出单价 ¥/百万token" style="flex:1;min-width:150px">
+          <input id="aiBudget" placeholder="月度预算 ¥" style="width:120px">
+        </div>
+        <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn-record" style="height:34px;padding:0 18px;font-size:13px;width:auto" onclick="saveAiConfig()">保存 AI 配置</button>
+          <button class="btn-cancel" style="height:34px;padding:0 18px;font-size:13px;width:auto" onclick="testAiConfig()">测试连接</button>
+          <span id="aiStateText" style="font-size:12px;color:#5b6169"></span>
+        </div>
+        <div id="aiHint" style="font-size:12px;color:#9aa0a8;margin-top:8px;line-height:1.7"></div>
+      </div>
       <div class="cfg-row">
         <label>代理访问令牌（仅局域网 / 远程访问时需要）</label>
         <input id="cfgProxyToken" type="password" placeholder="本机使用留空即可">
@@ -595,6 +667,7 @@
         未配置时导入文件将使用演示数据。
       </div>
       <div style="height:1px;background:#eef0f3;margin:20px 0 4px"></div>
+      <div style="font-size:11px;color:#aaa;text-align:right">App 版本 v2.0</div>
       <div class="cfg-row" style="display:flex;align-items:center;gap:8px">
         <input type="checkbox" id="watchEnabled" style="width:auto;height:auto">
         <label for="watchEnabled" style="margin:0">启用「下载目录自动导入」（配合浏览器下载插件，如 抖音下载大师）</label>
@@ -642,7 +715,7 @@
     <div style="padding:4px 24px 24px">
       <div class="cfg-row">
         <label>视频链接</label>
-        <input id="urlInput" placeholder="粘贴 抖音 / YouTube / B站 / 推特 等视频或播客链接" onkeydown="if(event.key==='Enter')confirmUrlImport()">
+        <input id="urlInput" placeholder="直接粘贴整段分享文案，自动识别其中的链接" oninput="onUrlInput()" onkeydown="if(event.key==='Enter')confirmUrlImport()">
       </div>
       <div class="cfg-row">
         <label>Cookie 来源（抖音等需要登录/签名的站点才用得上）</label>

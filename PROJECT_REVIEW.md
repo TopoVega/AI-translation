@@ -19,6 +19,9 @@
 | 服务端转写队列 | ✅ 新增 | `e8b2070` `/api/upload` + `/api/jobs/*`，转写不再依赖前端长驻；`03bbad0` 增加 GPU 串行队列 |
 | 可选令牌鉴权 | ✅ 新增 | `e8b2070` `AI_TINGJI_TOKEN`，默认关闭 |
 | 回归冒烟测试 | ✅ 新增 | `npm test`：16 项通过，覆盖网络暴露面、目录白名单、任务队列、令牌鉴权 |
+| 手机端 Android App | ✅ v3.0 原生版 | **v3.0（2026-09-21）`mobile-native/` Kotlin+Compose 全原生重写**：系统分享接收、ExoPlayer 播放+转写联动、抽帧、直转电脑已下载文件、任务重启恢复、ZXing 扫码；电脑端 API 零改动。历史：v2.x Capacitor WebView 版（含 v2.1 mobile.html 专属 UI）降级为备用；扫码令牌 key bug 已修 |
+| 局域网访问 | ✅ 新增 | `START-LAN.bat`（源码模式）+ `手机连接开关.bat`（打包 exe 模式，随 dist 分发）+ electron 读 `.lan-token.txt` 自动开 0.0.0.0 + 令牌；脚本自动显示局域网/Tailscale IP |
+| 出门在外 | ✅ 已落地 | 电脑端 Tailscale 已装（登录后生效）；`手机连接开关.bat` / `START-LAN.bat` 自动识别 Tailscale 地址；手机装 Tailscale 登录同账号即可远程访问 |
 | 其余 P2 | ⏳ 未处理 | 见第六节 |
 
 > 注意：所有改动需要**重启应用**才生效（当前运行中的 3210 进程仍是旧代码）。

@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   onProgress: (cb) => ipcRenderer.on('progress', (_e, data) => cb(data)),
+  retryLaunch: () => ipcRenderer.send('retry-launch'),
   isElectron: true,
   // 主界面请求打开内置浏览器（顶层窗口，共享登录会话）
   openBrowser: (url) => ipcRenderer.send('open-browser', url || ''),

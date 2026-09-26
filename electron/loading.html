@@ -33,6 +33,16 @@
     border-radius:3px; transition:width .4s ease;
   }
   .tip { font-size:12px; color:#b0b6bf; margin-top:14px; }
+  .retry {
+    display:none; margin:22px auto 0; padding:9px 26px; font-size:13px; font-family:inherit;
+    color:#fff; background:#0089ff; border:0; border-radius:8px; cursor:pointer;
+  }
+  .retry:hover { background:#007ae3; }
+  body.err .pct { color:#d9480f; }
+  body.err .msg { color:#d9480f; }
+  body.err .bar i { background:linear-gradient(90deg,#fa5252,#ff922b); }
+  body.err .tip { display:none; }
+  body.err .retry { display:block; }
 </style>
 </head>
 <body>
@@ -48,19 +58,58 @@
     <div class="pct" id="pct">0%</div>
     <div class="msg" id="msg">正在启动本地服务…</div>
     <div class="bar"><i id="bar"></i></div>
-    <div class="tip">模型就绪后自动进入应用</div>
+    <div class="tip" id="tip">模型就绪后自动进入应用 · <span id="elapsed">0 秒</span></div>
+    <button class="retry" id="retry">重新加载模型</button>
   </div>
   <script>
     var pctEl = document.getElementById('pct');
     var barEl = document.getElementById('bar');
     var msgEl = document.getElementById('msg');
+    var elapsedEl = document.getElementById('elapsed');
+    var retryBtn = document.getElementById('retry');
+    var shownPct = 0;
+    var startedAt = Date.now();
+
+    setInterval(function () {
+      if (document.body.className === 'err') return;
+      elapsedEl.textContent = Math.floor((Date.now() - startedAt) / 1000) + ' 秒';
+    }, 1000);
+
+    function fail(text) {
+      document.body.className = 'err';
+      msgEl.textContent = text;
+    }
+
     if (window.api && window.api.onProgress) {
       window.api.onProgress(function (data) {
-        var p = data.percent || 0;
+        if (data.failed) {
+          fail(data.error || data.msg || '模型加载失败');
+          return;
+        }
+        document.body.className = '';
+        /* 单调不回退：服务端每个锚点都代表真实完成，插值只增不减 */
+        var p = Math.max(shownPct, Math.min(100, data.percent || 0));
+        shownPct = p;
         pctEl.textContent = p + '%';
         barEl.style.width = p + '%';
         if (data.msg) msgEl.textContent = data.msg;
+        if (data.ready) {
+          pctEl.textContent = '100%';
+          barEl.style.width = '100%';
+          msgEl.textContent = '模型就绪，正在进入应用…';
+        }
       });
+    }
+    if (window.api && window.api.retryLaunch) {
+      retryBtn.onclick = function () {
+        document.body.className = '';
+        shownPct = 0;
+        startedAt = Date.now();
+        msgEl.textContent = '正在重新启动模型服务…';
+        retryBtn.disabled = true;
+        setTimeout(function () { retryBtn.disabled = false; }, 3000);
+        window.api.retryLaunch();
+      };
     }
   </script>
 </body>

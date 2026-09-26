@@ -3,6 +3,21 @@ const docs = [];   /* 听记列表：仅保存用户导入的真实文件 */
 const srcMap = { ai:["src-ai","AI带你看视频"], upload:["src-upload","上传文件"], live:["src-live","钉钉直播"] };
 const DEFAULT_CFG = { baseURL:"http://127.0.0.1:8000/v1", apiKey:"", model:"" };  /* 默认：本地大模型 */
 
+/* ============ 二维码生成（无依赖、SVG 输出，手机扫“AI带你看视频”自动填入地址令牌） ============ */
+function makeQrSvg(text){
+  /* qrcode-generator 库：完整纠错/掩码，屏幕拍照可识别 */
+  const qr = window.qrcode(0, "M");
+  qr.addData(String(text || ""));
+  qr.make();
+  const n = qr.getModuleCount();
+  const cell = 4, padCells = 2, w = (n + padCells * 2) * cell;
+  let rects = "";
+  for(let r = 0; r < n; r++) for(let c = 0; c < n; c++)
+    if(qr.isDark(r, c)) rects += '<rect x="' + ((c + padCells) * cell) + '" y="' + ((r + padCells) * cell) + '" width="' + cell + '" height="' + cell + '"/>';
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + w + ' ' + w + '" width="' + Math.min(w, 180) + '" height="' + Math.min(w, 180) + '" style="display:block">' +
+    '<rect width="' + w + '" height="' + w + '" fill="#fff"/><g fill="#000">' + rects + '</g></svg>';
+}
+
 let curTranscript = [], curTotal = 0, curMedia = null;
 
 /* ============ 本地持久化（IndexedDB：转写记录 + 原媒体文件 + 文件夹） ============ */
@@ -452,32 +467,89 @@ function buildGalleryHTML(){
     <p style="font-size:12px;color:#9aa0a8;margin-top:10px">💡 共 ${frames.length} 个关键帧 · 点击画面可跳转视频对应位置</p>
   </div>`;
 }
-function renderMinutes(){
-  if(curDoc && curDoc.realResult){
-    const text = curDoc.realResult.text || "";
-    const sents = splitSents(text);
-    const kws = extractKeywords(text, 10);
-    const summary = sents.slice(0,4).join("。");
-    $("pane-minutes").innerHTML = `
-    <div class="minutes-card">
-      <h3>📋 智能纪要 <span style="font-size:11px;color:#28a745;background:#eef7ee;padding:2px 8px;border-radius:6px">真实转写 · 本地生成</span></h3>
-      <div class="m-meta">
-        <span>主题<b>${esc(curDoc.name)}</b></span>
-        <span>时长<b>${fmtShort(curTotal)}</b></span>
-        <span>来源<b>导入${curDoc.isVideo?"视频":"音频"}</b></span>
-      </div>
-      <div class="m-sec"><h4>💬 摘要</h4><p>${summary ? esc(summary)+"。" : "（内容过短，无摘要）"}</p></div>
-      <div class="m-sec"><h4>🗂️ 全文概览</h4><p>共 <b>${sents.length}</b> 个句子 · <b>${text.length}</b> 字 · <b>${curTranscript.length}</b> 段转写</p></div>
-      <div class="m-sec"><h4>🔑 关键词</h4><p style="line-height:2">${kws.length ? kws.map(k=>'<span style="display:inline-block;background:#e6f2ff;color:#0089ff;border-radius:6px;padding:2px 10px;margin:2px 4px 2px 0"># '+esc(k)+'</span>').join("") : "—"}</p></div>
-      <div class="m-sec"><p style="font-size:12px;color:#9aa0a8">💡 纪要由本地算法基于真实转写文本生成；接入 LLM 后可获得结构化纪要与更精准摘要</p></div>
+/* ---------- AI 纪要（生成在服务端，这里只渲染）---------- */
+function aiBadge(text, color, bg){
+  return `<span style="font-size:11px;color:${color};background:${bg};padding:2px 8px;border-radius:6px;margin-left:6px">${esc(text)}</span>`;
+}
+function minutesCard(m){
+  const jump = s => `<b class="tx-time" style="cursor:pointer;color:#0089ff" onclick="seekTo(${s.at})">${fmtShort(s.at)}</b>`;
+  return `<div class="minutes-card">
+    <h3>📋 智能纪要 ${aiBadge("AI 生成 · " + (m.model || ""), "#0089ff", "#e6f2ff")}${m.cached ? aiBadge("缓存", "#28a745", "#eef7ee") : ""}</h3>
+    <div class="m-meta">
+      <span>主题<b>${esc(m.title || (curDoc && curDoc.name) || "")}</b></span>
+      <span>时长<b>${fmtShort(curTotal)}</b></span>
     </div>
-    ${buildGalleryHTML() || `<div class="minutes-card" style="background:linear-gradient(135deg,#f5f0ff,#eef5ff)">
-      <h3>📊 图文纪要 <span style="font-size:10px;color:#ff6b35;background:#fff0ea;padding:1px 6px;border-radius:6px">NEW</span></h3>
-      <p style="font-size:13px;color:#5b6169;line-height:1.8">导入视频后自动抓取关键帧生成图文纪要。<button style="color:#0089ff;font-size:13px" onclick="toast('正在生成图文纪要（原型演示）…')">立即生成 ›</button></p>
-    </div>`}`;
+    <div class="m-sec"><h4>💬 摘要</h4><p>${esc(m.summary || "")}</p></div>
+    <div class="m-sec"><h4>🗂️ 要点</h4><p style="line-height:2">${(m.points || []).map(p => "· " + esc(p)).join("<br>") || "—"}</p></div>
+    <div class="m-sec"><h4>⏱️ 时间轴</h4><p style="line-height:2">${(m.sections || []).map(s => jump(s) + " <b>" + esc(s.heading || "") + "</b> " + esc(s.text || "")).join("<br>") || "—"}</p></div>
+    <div class="m-sec"><h4>🔑 关键词</h4><p style="line-height:2">${(m.keywords || []).map(k => '<span style="display:inline-block;background:#e6f2ff;color:#0089ff;border-radius:6px;padding:2px 10px;margin:2px 4px 2px 0"># ' + esc(k) + '</span>').join("") || "—"}</p></div>
+    <div class="m-sec"><p style="font-size:12px;color:#9aa0a8">由大模型基于真实转写生成，可能不准确；点击时间轴可跳到原文位置。
+      <button style="color:#0089ff;font-size:12px;margin-left:6px" onclick="genMinutes(true)">重新生成 ›</button></p></div>
+  </div>`;
+}
+function localMinutesCard(){
+  const text = (curDoc.realResult && curDoc.realResult.text) || "";
+  const sents = splitSents(text), kws = extractKeywords(text, 10);
+  return `<div class="minutes-card">
+    <h3>📋 内容纪要 ${aiBadge("本地简版", "#d97706", "#fff7e6")}</h3>
+    <div class="m-sec"><h4>摘要</h4><p>${sents.slice(0, 4).join("。")}。</p></div>
+    <div class="m-sec"><h4>全文概览</h4><p>共 <b>${sents.length}</b> 个句子 · <b>${text.length}</b> 字 · <b>${curTranscript.length}</b> 段转写</p></div>
+    <div class="m-sec"><h4>关键词</h4><p style="line-height:2">${kws.map(k => '<span style="display:inline-block;background:#e6f2ff;color:#0089ff;border-radius:6px;padding:2px 10px;margin:2px 4px 2px 0"># ' + esc(k) + '</span>').join("") || "—"}</p></div>
+    <div class="m-sec"><p style="font-size:12px;color:#9aa0a8">这只是本地词频摘要。
+      ${_aiStatus && _aiStatus.enabled
+        ? '<button style="color:#0089ff;font-size:12px" onclick="genMinutes(true)">生成 AI 纪要 ›</button>'
+        : '在「设置 → AI 纪要 / 问答」填好大模型接口后，可生成结构化纪要。<button style="color:#0089ff;font-size:12px" onclick="openSettings()">去设置 ›</button>'}
+    </p></div>
+  </div>`;
+}
+function renderMinutes(){
+  if(!(curDoc && curDoc.realResult)){
+    $("pane-minutes").innerHTML = `<div style="text-align:center;color:#9aa0a8;padding:60px 0;font-size:13px">暂无纪要<br><br>导入音视频并完成真实转写后，此处生成智能纪要</div>`;
     return;
   }
-  $("pane-minutes").innerHTML = `<div style="text-align:center;color:#9aa0a8;padding:60px 0;font-size:13px">暂无纪要<br><br>导入音视频并完成转写后，此处将基于真实转写内容生成智能纪要</div>`;
+  if(minutesBusy){
+    $("pane-minutes").innerHTML = `<div class="processing"><div class="proc-spinner"></div>
+      <div class="proc-step">${esc(minutesStage)}</div>
+      <div class="proc-hint">大模型正在通读全文转写，长视频会分多段处理</div></div>`;
+    return;
+  }
+  const head = curDoc.minutes ? minutesCard(curDoc.minutes) : localMinutesCard();
+  $("pane-minutes").innerHTML = head + (buildGalleryHTML() || "");
+  if(!curDoc.minutes && !_aiStatusKnown) aiStatus().then(() => { if(!minutesBusy && curDoc && !curDoc.minutes) renderMinutes(); });
+}
+let minutesBusy = false, minutesStage = "";
+async function pollAiMinutes(job){
+  for(;;){
+    const s = await (await fetch(withToken("/api/ai/minutes/status?job=" + encodeURIComponent(job)))).json();
+    if(s.status === "done") return s.result;
+    if(s.status === "error") throw new Error(s.error || "纪要生成失败");
+    minutesStage = (s.stage || "生成中…") + " " + (s.percent || 0) + "%";
+    renderMinutes();
+    await sleep(1200);
+  }
+}
+async function genMinutes(force){
+  if(!curDoc || !(curDoc.realResult || {}).text){ toast("还没有转写内容"); return; }
+  const st = await aiStatus();
+  if(!st.enabled) return;                       // 没配大模型就安静地留着本地简版，别打扰
+  minutesBusy = true; minutesStage = "正在生成纪要…"; renderMinutes();
+  try {
+    const body = {
+      transcript: curDoc.realResult.text,
+      segments: (curDoc.realResult.segments || []).map(s => ({ start: s.start, end: s.end, text: s.text })),
+      durationSec: curTotal || 0, force: !!force,
+    };
+    let j = await fetch(apiUrl("/api/ai/minutes"), {
+      method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
+    }).then(async r => { const x = await r.json().catch(() => ({})); if(!r.ok) throw new Error(x.error || ("HTTP " + r.status)); return x; });
+    if(j.job) j = await pollAiMinutes(j.job);
+    curDoc.minutes = j; curDoc.minutesAt = Date.now();
+    await saveDoc(curDoc);
+  } catch(e){
+    toast("AI 纪要失败：" + e.message);
+  } finally {
+    minutesBusy = false; renderMinutes();
+  }
 }
 
 function switchPane(el){
@@ -564,12 +636,46 @@ function seekTo(t){
 function addQA(role,text){
   const d=document.createElement("div"); d.className="qa-msg "+role; d.innerHTML="<span></span>";
   d.firstChild.textContent=text; $("qaThreads").appendChild(d); $("qaThreads").scrollTop=99999;
+  return d;
 }
-function askAI(preset){
+/* 模型输出的 [mm:ss] 引用渲染成可点击跳转；先 esc 再替换，标签本身不可能带 HTML */
+/* 只把服务端认可过的时间戳变成可点击的跳转。模型偶发地编一个时间，
+   后端吸附不上会保留原文但不进 cites —— 前端要是照旧全部加链接，点了就会跳到片段之外。 */
+function qaHTML(text, cites){
+  const ok = new Set((cites || []).map(c => Number(c && c.at)).filter(n => isFinite(n)));
+  return esc(String(text || "")).replace(/\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]/g,
+    (m, a, b, c) => {
+      const at = c ? (+a * 3600 + +b * 60 + +c) : (+a * 60 + +b);
+      if (!ok.has(at)) return m;
+      return `<a href="javascript:;" onclick="seekTo(${at})" style="color:#0089ff;cursor:pointer">[${m.slice(1, -1)}]</a>`;
+    }).replace(/\n/g, "<br>");
+}
+async function askAI(preset){
   const q = preset || $("qaInput").value.trim(); if(!q) return;
   if(!preset) $("qaInput").value="";
   addQA("user",q);
-  setTimeout(()=>addQA("ai", aiAnswer(q)), 600);
+  const bubble = addQA("ai","…");
+  const span = bubble.firstChild;
+  const st = await aiStatus();
+  if(st.enabled && curDoc && curDoc.realResult){
+    try {
+      const j = await fetch(apiUrl("/api/ai/ask"), {
+        method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }),
+        body: JSON.stringify({
+          question: q, transcript: curDoc.realResult.text,
+          segments: (curDoc.realResult.segments || []).map(s => ({ start: s.start, end: s.end, text: s.text })),
+          minutes: curDoc.minutes || null, durationSec: curTotal || 0,
+        }),
+      }).then(async r => { const x = await r.json().catch(() => ({})); if(!r.ok) throw new Error(x.error || ("HTTP "+r.status)); return x; });
+      span.innerHTML = qaHTML(j.answer, j.cites) + (j.global ? "" : " <span style=\"opacity:.55;font-size:11px\">· 依据相关片段</span>");
+      $("qaThreads").scrollTop = 99999;
+      return;
+    } catch(e){
+      span.textContent = "AI 问答失败：" + e.message + "（下面改用本地检索）\n" + aiAnswer(q);
+      return;
+    }
+  }
+  span.textContent = aiAnswer(q);
 }
 function aiAnswer(q){
   if(curDoc && curDoc.realResult){
@@ -589,15 +695,15 @@ function aiAnswer(q){
 const tplData = {
   "推荐":[
     ["📊","图文纪要","图文融合，一图掌握会议全貌与关键要点","NEW",1],
-    ["📝","会议纪要","帮我智能总结会议内容并生成待办","FREE",1],
+    ["📝","会议纪要","智能总结会议内容与要点","FREE",1],
     ["🗒️","日常记录","帮我分段总结摘要","FREE",1],
     ["🤝","客户拜访","拜访要点总结，沉淀客户跟进线索","FREE",1],
     ["💼","面试报告","适用于企业招聘的结构化面试评估","FREE",1],
     ["📚","学习笔记","帮我精准捕捉课堂精华","FREE",1],
   ],
-  "会议":[["📝","会议纪要","智能总结会议内容生成待办","FREE",1],["📊","图文纪要","图文融合的会议全貌","NEW",1],["🎥","直播回放导入","导入直播回放自动生成纪要","FREE",1]],
+  "会议":[["📝","会议纪要","智能总结会议内容与要点","FREE",1],["📊","图文纪要","图文融合的会议全貌","NEW",1],["🎥","直播回放导入","导入直播回放自动生成纪要","FREE",1]],
   "面试":[["💼","面试报告","结构化面试评估表","FREE",1],["🎤","采访速记","采访问答式整理","FREE",1]],
-  "销售":[["📞","电话记录","通话要点与跟进提醒","FREE",1],["🤝","客户拜访","拜访要点总结","FREE",1]],
+  "销售":[["📞","电话记录","通话要点归纳","FREE",1],["🤝","客户拜访","拜访要点总结","FREE",1]],
   "医疗":[["🏥","病例讨论","病例讨论会结构化记录","",1],["💊","用药指导","医嘱与用药说明记录","",1]],
   "法律":[["⚖️","庭审记录","庭审要点与时间线","",1],["📑","合同谈判","条款分歧与让步记录","",1]],
   "金融":[["📈","路演记录","路演问答与投资亮点","",1]],
@@ -681,14 +787,30 @@ function extractUrl(t){
   const m = (t || "").match(/https?:\/\/[A-Za-z0-9\-._~:\/?#\[\]@!$&'()*+,;=%]+/);
   return m ? m[0] : "";
 }
+/* 贴入整段分享文案时立即替换成识别出的纯链接，所见即所得 */
+function onUrlInput(){
+  const el = $("urlInput"); if(!el) return;
+  const raw = el.value;
+  if(raw === (el.__shownUrl || "")) return;   /* 自己替换触发的 input 事件，跳过 */
+  const u = extractUrl(raw);
+  if(u && u !== raw.trim()){
+    el.value = u; el.__shownUrl = u;
+    toast("已识别链接：" + u, 3000);
+  }
+}
 function openUrlImport(){ $("urlInput").value=""; try { const s = localStorage.getItem("dlCookieSource")||""; if($("urlCookie")) $("urlCookie").value = s; } catch(e){} const bb=$("btnOpenBrowser"); if(bb) bb.style.display = IS_ELECTRON ? "inline-block" : "none"; $("maskUrl").classList.remove("hidden"); setTimeout(()=>$("urlInput").focus(),50); }
 function closeUrlImport(){ $("maskUrl").classList.add("hidden"); }
-function confirmUrlImport(){
+async function confirmUrlImport(){
   const raw = $("urlInput").value.trim();
   const url = extractUrl(raw) || raw;
   if(!url || !/^https?:\/\//i.test(url)){ toast("请输入视频链接（可直接粘贴整段分享文案）"); return; }
   const browser = ($("urlCookie") && $("urlCookie").value) || "";
   try { localStorage.setItem("dlCookieSource", browser); } catch(e) {}
+  /* 手机端：没连上电脑前不发起下载，先自动寻找（点太快也不会打到 App 自身页面） */
+  if (isNativeApp() && !getServerAddr()) {
+    const ok = await connectToServer(true);
+    if (!ok) { openSettings(); return; }
+  }
   closeUrlImport();
   importFromUrl(url, browser);
 }
@@ -769,7 +891,9 @@ async function importFromUrl(url, browser){
   showDlProg("正在解析链接…");
   let jobId;
   try{
-    const r = await fetch("/api/download", { method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ url, browser: browser || "" }) });
+    const r = await fetch(apiUrl("/api/download"), { method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ url, browser: browser || "" }) });
+    const ct = r.headers.get("content-type") || "";
+    if(ct.indexOf("json") < 0) throw new Error(isNativeApp() ? "未连接到电脑：点右上角设置 → 「自动寻找电脑」" : "服务返回异常");
     const j = await r.json();
     if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
     jobId = j.job;
@@ -890,6 +1014,315 @@ function showNotConfigured(){
   toast("未配置转写接口，请点击右上角 ⚙ 配置");
 }
 
+/* ---------- 手机 App 连接电脑服务器的地址 ----------
+   桌面浏览器同源访问留空即可；Android App 内页面从本地加载，
+   所有 /api、/media 请求必须加上这里配置的电脑地址。 */
+function getServerAddr(){
+  try { return (localStorage.getItem("aiServerAddr") || "").trim().replace(/\/+$/, ""); } catch(e){ return ""; }
+}
+function apiUrl(u){
+  const base = getServerAddr();
+  if(!base) return u;
+  return base + (String(u).charAt(0) === "/" ? u : "/" + u);
+}
+function isNativeApp(){ return !!(window.AITingjiNativeCache && window.AITingjiNativeCache.enabled); }
+
+/* ---------- 手机自动发现电脑 ----------
+   原生插件拿本机 IP → 推断所在 /24 网段 → 并发扫描 3210 端口 → /api/lan/info 凭 app 字段识别。
+   配对成功后把电脑的 Tailscale 地址一并存下，出门（4G+Tailscale）时先试它。 */
+function getDeviceIPs(){
+  /* 原生插件拿本机 IP。带超时竞速：插件卡死/未注册时也能继续走扫描兜底 */
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ips) => { if(done) return; done = true; resolve(ips); };
+    setTimeout(() => finish([]), 1500);
+    const ni = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NetInfo;
+    if (!ni) { finish([]); return; }
+    try {
+      Promise.resolve(ni.getIPs()).then(r => finish((r && r.ips) || [])).catch(() => finish([]));
+    } catch(e){ finish([]); }
+  });
+}
+/* XHR 兜底探测：WebView 对 fetch 有限制时用它，避免扫描一个都打不通 */
+function probeServer(url, timeoutMs){
+  const ms = timeoutMs || 700;
+  let ctl = null;
+  try { ctl = new AbortController(); } catch(e){}
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if(done) return; done = true; clearTimeout(timer); resolve(v); };
+    const timer = setTimeout(() => { try { if (ctl) ctl.abort(); } catch(e){} finish(null); }, ms);
+    const onJson = (j) => finish(j && j.app === "ai-tingji-video" && j.lan ? j : null);
+    try {
+      fetch(url + "/api/lan/info", ctl ? { signal: ctl.signal } : undefined)
+        .then(r => (r.ok ? r.json() : null)).then(onJson)
+        .catch(() => xhrProbe(url, ms, onJson));
+    } catch(e){ xhrProbe(url, ms, onJson); }
+  });
+}
+function xhrProbe(url, ms, onJson){
+  try {
+    const x = new XMLHttpRequest();
+    x.open("GET", url + "/api/lan/info", true);
+    x.timeout = ms;
+    x.onload = () => {
+      let j = null;
+      try { j = JSON.parse(x.responseText || "null"); } catch(e){}
+      onJson(j);
+    };
+    x.onerror = () => onJson(null);
+    x.ontimeout = () => onJson(null);
+    x.onabort = () => onJson(null);
+    x.send();
+  } catch(e){ onJson(null); }
+}
+/* 连接日志：手机端自动发现全程留痕，设置页可见，定位问题不再靠猜 */
+let scanLogLines = [];
+try { scanLogLines = JSON.parse(localStorage.getItem("aiScanLog") || "[]"); if(!Array.isArray(scanLogLines)) scanLogLines = []; } catch(e){ scanLogLines = []; }
+function pushScanLog(line){
+  const t = new Date();
+  const ts = String(t.getHours()).padStart(2,"0") + ":" + String(t.getMinutes()).padStart(2,"0") + ":" + String(t.getSeconds()).padStart(2,"0");
+  scanLogLines.push(ts + " " + line);
+  if(scanLogLines.length > 60) scanLogLines = scanLogLines.slice(-60);
+  try { localStorage.setItem("aiScanLog", JSON.stringify(scanLogLines)); } catch(e){}
+  const el = $("srvScanLog");
+  if(el) el.textContent = scanLogLines.join("\n");
+}
+async function autoDiscoverServer(){
+  if(!isNativeApp()) return null;
+  const ips = await getDeviceIPs();
+  const subnets = new Set();
+  ips.forEach(ip => {
+    const p = ip.split(".");
+    if(p.length === 4) subnets.add(p[0] + "." + p[1] + "." + p[2]);
+  });
+  /* 拿不到手机 IP（插件卡死/无权限）时，改为扫描常见家庭网段兜底，不轻易放弃 */
+  if(!subnets.size){
+    pushScanLog("未能获取手机 IP，改为扫描常见网段（192.168.x / 10.0.0.x）");
+    ["192.168.1", "192.168.0", "192.168.3", "10.0.0"].forEach(s => subnets.add(s));
+  } else {
+    pushScanLog("手机IP：" + ips.join("、"));
+  }
+  const self = new Set(ips);
+  const candidates = [];
+  subnets.forEach(s => {
+    for(let i = 1; i < 255; i++){
+      const ip = s + "." + i;
+      if(!self.has(ip)) candidates.push("http://" + ip + ":3210");
+    }
+  });
+  pushScanLog("扫描网段：" + Array.from(subnets).join("、") + "，共 " + candidates.length + " 个地址");
+  const DEADLINE = Date.now() + 25000;   /* 整体截止：即使极端情况也不无限等 */
+  const BATCH = 32;
+  for(let i = 0; i < candidates.length; i += BATCH){
+    if(Date.now() > DEADLINE) { pushScanLog("扫描超时截止"); break; }
+    const batch = candidates.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map(u => probeServer(u, 900)));
+    pushScanLog("已探测 " + Math.min(i + BATCH, candidates.length) + " / " + candidates.length);
+    for(let j = 0; j < results.length; j++){
+      if(results[j]){
+        pushScanLog("找到电脑：" + batch[j]);
+        return { url: batch[j], info: results[j] };
+      }
+    }
+  }
+  pushScanLog("扫描完成，未发现电脑");
+  return null;
+}
+/* 手机连接入口：先验已存地址（含出门时存的 Tailscale），失败则扫描当前网段 */
+async function connectToServer(verbose){
+  if(!isNativeApp()){ pushScanLog("非App原生环境，无法自动寻找（此页面在浏览器里打开）"); return false; }
+  pushScanLog("开始连接电脑…");
+  const saved = getServerAddr();
+  if(saved){
+    pushScanLog("验证已保存地址 " + saved + " …");
+    const info = await probeServer(saved, 2500);
+    if(info){ pushScanLog("已连接：" + saved); if(verbose) toast("已连接电脑：" + saved); await rememberServer(saved, info); return true; }
+    pushScanLog("已保存地址无响应，继续寻找");
+  }
+  const savedTS = [];
+  try { (JSON.parse(localStorage.getItem("aiServerTS") || "[]")).forEach(u => savedTS.push(u)); } catch(e){}
+  for(const u of savedTS){
+    if(u === saved) continue;
+    pushScanLog("尝试 Tailscale 地址 " + u + " …");
+    const info = await probeServer(u, 2500);
+    if(info){
+      try { localStorage.setItem("aiServerAddr", u); } catch(e){}
+      pushScanLog("已通过 Tailscale 连接：" + u);
+      if(verbose) toast("已通过 Tailscale 连接电脑：" + u);
+      await rememberServer(u, info);
+      return true;
+    }
+    pushScanLog("Tailscale 地址无响应");
+  }
+  if(verbose) toast("正在寻找电脑（约10秒，请稍候）…", 15000);
+  pushScanLog("开始扫描当前 Wi-Fi 网段…");
+  const found = await autoDiscoverServer();
+  if(!found){
+    if(verbose) toast("未找到电脑：请确认手机和电脑连着同一个 Wi-Fi，且电脑已打开 AI带你看视频。也可在设置里手动填 http://192.168.3.10:3210", 12000);
+    return false;
+  }
+  try { localStorage.setItem("aiServerAddr", found.url); } catch(e){}
+  await rememberServer(found.url, found.info);
+  pushScanLog("连接成功：" + found.url);
+  toast("已自动连接电脑：" + found.url, 5000);
+  return true;
+}
+async function rememberServer(url, info){
+  if(!info || !Array.isArray(info.tailscaleIPs)) return;
+  const ts = info.tailscaleIPs.map(ip => "http://" + ip + ":" + (info.port || 3210));
+  try { localStorage.setItem("aiServerTS", JSON.stringify(ts)); } catch(e){}
+}
+/* 手机端：检测剪贴板里是否有本 App 的配对二维码（aitj://addr?t=token），自动填入 */
+async function applyQrFromClipboard(){
+  if(!isNativeApp()) return false;
+  try {
+    const clip = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Clipboard;
+    if(!clip) return false;
+    const r = await Promise.resolve(clip.read()).catch(() => null);
+    const txt = (r && (r.value || r.text)) || "";
+    const m = String(txt).match(/^aitj:\/\/([^?]+)\?t=(.+)$/);
+    if(!m) return false;
+    const addr = "http://" + m[1];
+    const token = decodeURIComponent(m[2] || "");
+    try { localStorage.setItem("aiServerAddr", addr); localStorage.setItem("aiProxyToken", token); } catch(e){}
+    pushScanLog("扫码填入：" + addr + "（令牌已保存）");
+    toast("已扫码填入服务器地址和令牌", 3000);
+    /* 立即测试连接 */
+    setTimeout(() => { const ok = connectToServer(true); }, 300);
+    return true;
+  } catch(e){ return false; }
+}
+/* 手机端扫码配对：用系统相机拍照，再用 jsQR 本地识别，不依赖 Google 服务 */
+async function scanQrAndConnect(){
+  if(!isNativeApp()){ toast("仅手机 App 支持扫码配对"); return; }
+  pushScanLog("打开相机拍照…");
+  try {
+    /* 调起系统相机拍照 */
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.capture = "environment";   /* 后置摄像头 */
+    input.style.display = "none";
+    document.body.appendChild(input);
+    const file = await new Promise((resolve) => {
+      input.onchange = () => resolve(input.files[0] || null);
+      input.click();
+      setTimeout(() => resolve(null), 30000);   /* 30秒超时 */
+    });
+    document.body.removeChild(input);
+    if(!file){ pushScanLog("拍照取消或超时"); return; }
+    pushScanLog("照片已拍，正在识别二维码…");
+    /* 读照片为 ImageData，交给 jsQR 识别 */
+    const bitmap = await createImageBitmap(file);
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const code = (typeof window.jsQR !== "undefined") ? window.jsQR(imageData.data, imageData.width, imageData.height) : null;
+    if(!code){ pushScanLog("照片里没有识别到二维码"); toast("没识别到二维码，请对准电脑屏幕再拍一次", 5000); return; }
+    const content = code.data;
+    const m = String(content).match(/^aitj:\/\/([^?]+)\?t=(.+)$/);
+    if(!m){ pushScanLog("二维码内容不是本 App 的配对码"); toast("这不是本 App 的配对二维码，请对准电脑设置页的二维码", 5000); return; }
+    const addr = "http://" + m[1];
+    const token = decodeURIComponent(m[2] || "");
+    try { localStorage.setItem("aiServerAddr", addr); localStorage.setItem("aiProxyToken", token); } catch(e){}
+    pushScanLog("扫码成功：" + addr);
+    toast("扫码成功，正在连接…", 3000);
+    setTimeout(() => { connectToServer(true); }, 300);
+  } catch(e){ pushScanLog("扫码失败：" + e.message); toast("扫码失败：" + e.message, 4000); }
+}
+async function testServerAddr(){
+  const addr = ($("cfgServerAddr").value || "").trim().replace(/\/+$/, "");
+  if(!/^https?:\/\/.+/i.test(addr)){ toast("请先填写以 http:// 开头的服务器地址"); return; }
+  pushScanLog("手动测试 " + addr + " …");
+  toast("正在连接 " + addr + " …");
+  try {
+    const r = await fetch(addr + "/api/watch/config", { headers: apiHeaders() });
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    try { localStorage.setItem("aiServerAddr", addr); } catch(e){}
+    pushScanLog("手动测试成功，已保存：" + addr);
+    toast("连接成功，手机可以使用了");
+  } catch(e) {
+    pushScanLog("手动测试失败：" + e.message);
+    toast("连接失败：" + e.message + "，请确认手机与电脑同一网络、电脑已运行 AI带你看视频", 6000);
+  }
+}
+/* 桌面端设置页「手机连接」卡片：显示服务器地址与令牌，供抄到手机 App */
+async function loadLanInfo(){
+  const row = $("lanInfoRow"), box = $("lanInfoBox");
+  if(!row || !box) return;
+  if(isNativeApp()){ row.style.display = "none"; return; }
+  let info = null;
+  try {
+    const r = await fetch(apiUrl("/api/lan/info"));
+    if(r.ok) info = await r.json();
+  } catch(e){}
+  row.style.display = info ? "" : "none";
+  if(!info) return;
+  const urls = [];
+  (info.lanIPs || []).forEach(ip => urls.push({ u: "http://" + ip + ":" + info.port, tag: "在家（同一 Wi-Fi）" }));
+  (info.tailscaleIPs || []).forEach(ip => urls.push({ u: "http://" + ip + ":" + info.port, tag: "出门在外（Tailscale）" }));
+  let html = "";
+  if(!info.lan){
+    html += '<div style="color:#f59e0b">⚠ 当前服务仅监听本机，手机无法连接</div>';
+  } else if(!urls.length){
+    html += '<div style="color:#f59e0b">⚠ 未检测到局域网 IP，请检查网络连接</div>';
+  } else {
+    urls.forEach((x, i) => {
+      html += '<div>服务器地址 ' + (i ? "" : "① ") + '<b style="user-select:all">' + esc(x.u) + '</b>'
+        + ' <span style="opacity:.55">· ' + esc(x.tag) + '</span>'
+        + ' <a href="javascript:;" onclick="copyText(\'' + esc(x.u) + '\')" style="color:#6ea8fe;margin-left:6px">复制</a></div>';
+    });
+    if(info.token){
+      html += '<div>访问令牌 <b style="user-select:all;font-family:monospace;letter-spacing:1px">' + esc(info.token) + '</b>'
+        + ' <a href="javascript:;" onclick="copyText(\'' + esc(info.token) + '\')" style="color:#6ea8fe;margin-left:6px">复制</a></div>';
+    }
+    html += '<div style="opacity:.5;margin-top:2px">手机 App：设置 → 服务器地址 + 令牌 → 测试连接。填一次即可，永久有效。</div>';
+  }
+  box.innerHTML = html;
+  /* 生成扫码二维码：优先第一个局域网地址（在家场景），手机扫一下自动填入地址和令牌 */
+  const qrBox = $("lanQrBox");
+  if(qrBox && urls.length){
+    const payload = "aitj://" + urls[0].u.replace(/^https?:\/\//, "") + "?t=" + (info.token || "");
+    try { qrBox.innerHTML = makeQrSvg(payload); } catch(e){ qrBox.innerHTML = '<div style="font-size:12px;color:#999">二维码生成失败，请手动复制上方地址</div>'; }
+  }
+  refreshPhoneCache();
+}
+function fmtBytes(b){
+  b = Number(b) || 0;
+  return b >= 1073741824 ? (b/1073741824).toFixed(2)+" GB" : (b >= 1048576 ? (b/1048576).toFixed(1)+" MB" : Math.round(b/1024)+" KB");
+}
+async function refreshPhoneCache(){
+  const box = $("phoneCacheBox"); if(!box) return;
+  box.textContent = "检测中…";
+  let s = null;
+  try { const r = await fetch(withToken("/api/phone/cache")); if(r.ok) s = await r.json(); } catch(e){}
+  if(!s){ box.innerHTML = '<span style="color:#999">读取失败</span>'; return; }
+  box.innerHTML = s.count
+    ? ('<b>' + s.count + '</b> 个文件 · 占用 <b>' + fmtBytes(s.bytes) + '</b><br>'
+       + '<span style="opacity:.6">手机缓存完成后，电脑这份可以直接清掉；电脑自己导入的不受影响。</span>')
+    : '<span style="opacity:.6">暂无手机端下载的文件。</span>';
+}
+async function clearPhoneCache(){
+  if(!window.confirm("清空电脑上的手机端下载文件？\n\n只删手机发起的下载（已缓存在手机上的那些），\n电脑自己导入的视频不会被动到。")) return;
+  try {
+    const r = await fetch(withToken("/api/phone/cache/clear"), { method:"POST" });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
+    if(!j.removed && j.skipped) toast(j.skipped + " 个文件正在下载/播放或刚下完，暂未删除，请稍后再试");
+    else toast("已清空 " + (j.removed||0) + " 个文件，释放 " + fmtBytes(j.bytes) + (j.skipped ? ("；" + j.skipped + " 个在用已跳过") : ""));
+  } catch(e){ toast("清理失败：" + e.message); }
+  refreshPhoneCache();
+}
+function copyText(t){
+  try {
+    navigator.clipboard.writeText(t).then(() => toast("已复制"), () => toast(t));
+  } catch(e) { toast(t); }
+}
+
 /* ---------- 代理访问令牌（仅当服务端设置 AI_TINGJI_TOKEN 时需要） ---------- */
 function getProxyToken(){
   try { return localStorage.getItem("proxyToken") || ""; } catch(e){ return ""; }
@@ -900,11 +1333,12 @@ function apiHeaders(extra){
   if(t) h["x-ai-tingji-token"] = t;
   return h;
 }
-/* 媒体经 <video src>/<img src> 加载，无法带请求头，令牌只能走查询串 */
+/* 媒体经 <video src>/<img src> 加载，无法带请求头，令牌只能走查询串；手机 App 下还需补服务器前缀 */
 function withToken(url){
   const t = getProxyToken();
-  if(!t) return url;
-  return url + (url.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(t);
+  const full = apiUrl(url);
+  if(!t) return full;
+  return full + (full.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(t);
 }
 
 /* ---------- 转写接口配置 ---------- */
@@ -921,7 +1355,15 @@ function openSettings(){
   $("cfgKey").value = c.apiKey || "";
   $("cfgModel").value = c.model || "";
   $("cfgProxyToken").value = getProxyToken();
+  const srvRow = $("srvAddrRow");
+  if(srvRow) srvRow.style.display = isNativeApp() ? "" : "none";
+  const srvInput = $("cfgServerAddr");
+  if(srvInput) srvInput.value = getServerAddr();
+  const slog = $("srvScanLog");
+  if(slog) slog.textContent = scanLogLines.length ? scanLogLines.join("\n") : "（连接日志：点「自动寻找电脑」后这里会逐步显示过程和结果）";
+  loadLanInfo();
   loadWatchConfig();
+  loadAiSettings();
   refreshStoreUsage();
   $("maskSet").classList.remove("hidden");
 }
@@ -956,11 +1398,66 @@ async function purgeMedia(){
   toast("已清理全部原媒体，转写内容保留");
   await refreshStoreUsage();
 }
+/* ---------- AI 能力配置：Key 只存电脑，永不下发手机 ---------- */
+let _aiStatus = null, _aiStatusKnown = false;
+async function aiStatus(force){
+  if(_aiStatus && !force) return _aiStatus;
+  try {
+    const r = await fetch(withToken("/api/ai/status"));
+    if(r.ok){ _aiStatus = await r.json(); _aiStatusKnown = true; }
+  } catch(e){}
+  return _aiStatus || { enabled:false };
+}
+async function loadAiSettings(){
+  const row = $("aiCfgRow"); if(!row) return;
+  const st = await aiStatus(true);
+  if($("aiBase")) $("aiBase").value = st.base || "";
+  if($("aiModel")) $("aiModel").value = st.model || "";
+  if($("aiKey")){ $("aiKey").value = ""; $("aiKey").placeholder = st.hasKey ? "已保存（留空表示不修改）" : "API Key"; }
+  const state = $("aiStateText");
+  if(state) state.textContent = st.enabled
+    ? ("已启用 · " + st.host + " · 本月 " + st.monthTokens + " token" + (st.monthEstCny != null ? (" / 估算 ¥" + st.monthEstCny) : ""))
+    : "未启用（三端使用本地词频摘要）";
+  const hint = $("aiHint");
+  if(hint) hint.innerHTML = st.envOverridden
+    ? "⚠ 检测到环境变量已设置大模型地址或 Key，环境变量优先于这里保存的内容。"
+    : "保存后即刻生效，无需重启。Key 只写进电脑本机的 <code>.llm-config.json</code>（已被 git 忽略），不会下发到手机。";
+}
+async function saveAiConfig(){
+  const body = { base: $("aiBase").value.trim(), model: $("aiModel").value.trim(), key: $("aiKey").value.trim() };
+  /* 空串不提交：否则单价会被意外清零 */
+  const num = (id, key) => { const v = $(id).value.trim(); if(v !== "") body[key] = v; };
+  num("aiPriceIn", "priceInCnyPerM"); num("aiPriceOut", "priceOutCnyPerM"); num("aiBudget", "monthlyBudgetCny");
+  try {
+    const r = await fetch(apiUrl("/api/ai/config"), {
+      method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    toast(j.enabled ? "AI 配置已保存并生效" : "已保存，但地址或 Key 未填全，暂不启用");
+    await loadAiSettings();
+  } catch(e){ toast("保存失败：" + e.message); }
+}
+async function testAiConfig(){
+  const t = $("aiStateText");
+  if(t) t.textContent = "测试中…";
+  try {
+    const r = await fetch(apiUrl("/api/ai/test"), { method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }) });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    if(t) t.textContent = "连接正常 · " + j.ms + "ms · " + j.model;
+    toast("测试通过：" + j.sample);
+  } catch(e){
+    if(t) t.textContent = "测试失败";
+    toast("测试失败：" + e.message);
+  }
+}
 function saveSettings(){
   const cfg = { baseURL:$("cfgBase").value.trim(), apiKey:$("cfgKey").value.trim(), model:$("cfgModel").value.trim() };
   localStorage.setItem("asrConfig", JSON.stringify(cfg));
   try { localStorage.setItem("proxyToken", ($("cfgProxyToken").value || "").trim()); } catch(e){}
-  refreshGear(); closeSettings();
+  try { localStorage.setItem("aiServerAddr", ($("cfgServerAddr") && $("cfgServerAddr").value || "").trim().replace(/\/+$/, "")); } catch(e){}
+  refreshGear(); refreshModelChip(); closeSettings();
   const isLocal = /127\.0\.0\.1|localhost/.test(cfg.baseURL);
   toast(cfg.baseURL
     ? (isLocal ? "已配置本地服务，导入音视频将走真实转写" : (cfg.apiKey ? "已配置云端服务，导入将走真实转写" : "已配置云端地址但未填 Key，转写可能失败"))
@@ -970,6 +1467,38 @@ function refreshGear(){
   const c = getCfg();
   $("gearBtn").classList.toggle("on", !!(c && c.baseURL));
   $("gearBtn").title = (c && c.baseURL) ? "转写接口已配置（真实转写）" : "转写接口设置（未配置）";
+}
+
+/* ---------- 本机模型状态灯 ----------
+   模型服务是独立进程，挂了/没起来/还在加载在网页上原本毫无痕迹，
+   用户只能等第一次转写报 500 才知道。状态由服务端 /api/model/status 转述。 */
+let modelTimer = null;
+function setModelChip(cls, text, title){
+  const chip = $("modelChip"); if(!chip) return;
+  chip.className = "model-chip " + cls;
+  const t = $("modelChipText"); if(t) t.textContent = text;
+  chip.title = title || text;
+}
+async function refreshModelChip(){
+  /* 配了云端接口时，本机模型是死是活与转写无关，不该报一条红色告警 */
+  const cfg = getCfg();
+  if (cfg && cfg.baseURL && !/127\.0\.0\.1|localhost/i.test(cfg.baseURL)) {
+    return setModelChip("ok", "云端转写", "转写走已配置的云端接口：" + cfg.baseURL);
+  }
+  let s = null;
+  try {
+    const r = await fetch(withToken("/api/model/status"));
+    if(r.ok) s = await r.json();
+  } catch(e){ /* 代理不可达，落到下面的分支 */ }
+  if(!s) return setModelChip("bad", "服务不可达", "网页代理没有响应，请重新双击 START.bat");
+  if(!s.reachable) return setModelChip("bad", "模型未启动", "本机模型服务（端口 8000）未运行：转写会失败，可重新双击 START.bat");
+  if(s.failed) return setModelChip("bad", "模型加载失败", s.error || s.msg || "模型加载失败");
+  if(s.ready) return setModelChip("ok", "模型就绪", "本机 MOSS 模型已就绪，导入即可真实转写");
+  setModelChip("busy", "模型加载中 " + (s.percent || 0) + "%", s.msg || "模型正在加载");
+}
+function startModelChip(){
+  refreshModelChip();
+  if(!modelTimer) modelTimer = setInterval(refreshModelChip, 8000);
 }
 
 /* ---------- 下载目录自动导入（配合浏览器下载插件，如 抖音下载大师） ---------- */
@@ -988,7 +1517,7 @@ async function saveWatch(){
   const enabled = $("watchEnabled").checked;
   const dir = $("watchDir").value.trim();
   try{
-    const r = await fetch("/api/watch", { method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ enabled, dir }) });
+    const r = await fetch(apiUrl("/api/watch"), { method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ enabled, dir }) });
     const j = await r.json(); if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
     watchState = j;
     toast(j.enabled ? ("已开启自动导入，监听："+(j.dir||"")) : "已关闭自动导入");
@@ -1025,12 +1554,17 @@ function fileToBase64(file){
     r.readAsDataURL(file);
   });
 }
-let procStartTime = 0, procTimer = null;
+let procStartTime = 0, procTimer = null, procShownPct = 0;
 function showProcessingUI(stepText, hintHTML){
   procStartTime = Date.now();
+  procShownPct = 0;
   $("pane-transcript").innerHTML = `<div class="processing">
     <div class="proc-spinner"></div>
     <div class="proc-step" id="procStep">${stepText}</div>
+    <div id="procBar" style="display:none;margin:16px auto 0;width:280px;max-width:80vw">
+      <div style="height:8px;background:#eef0f3;border-radius:6px;overflow:hidden"><i id="procBarFill" style="display:block;height:100%;width:0%;background:linear-gradient(90deg,#0089ff,#37b24d);transition:width .5s ease"></i></div>
+      <div id="procPct" style="margin-top:8px;font-size:12px;color:#0089ff;font-variant-numeric:tabular-nums">0%</div>
+    </div>
     <div class="proc-hint">${hintHTML||""}</div>
     <div class="proc-elapsed" id="procElapsed">已用时 0 秒</div>
     <button id="procAbort" onclick="abortTranscribe()" style="margin-top:14px;height:34px;padding:0 20px;font-size:13px;border:1px solid #e5e7eb;border-radius:8px;background:#fff;color:#5b6169;cursor:pointer">中止转写</button>
@@ -1040,6 +1574,15 @@ function showProcessingUI(stepText, hintHTML){
     const el = $("procElapsed");
     if(el) el.textContent = "已用时 " + Math.floor((Date.now()-procStartTime)/1000) + " 秒";
   }, 1000);
+}
+/* 服务端已经把段内耗时插值算好了，这里只做单调显示 */
+function setProcPct(p){
+  if(typeof p !== "number") return;
+  procShownPct = Math.max(procShownPct, Math.min(100, p));
+  const w = $("procBar"); if(!w) return;
+  w.style.display = "block";
+  const f = $("procBarFill"); if(f) f.style.width = procShownPct + "%";
+  const t = $("procPct"); if(t) t.textContent = procShownPct + "%";
 }
 function stopProcTimer(){
   clearInterval(procTimer);
@@ -1090,7 +1633,7 @@ function blobToBase64(blob){
   });
 }
 async function callTranscribe(cfg, filename, mime, dataBase64){
-  const r = await fetch("/api/transcribe", {
+  const r = await fetch(apiUrl("/api/transcribe"), {
     method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }),
     body: JSON.stringify({ filename, mime, dataBase64, config:cfg })
   });
@@ -1167,7 +1710,7 @@ async function localTranscribe(file, doc, cfg){
 
 /* ---------- 服务端转写任务（优先路径） ---------- */
 async function uploadForJob(file){
-  const r = await fetch("/api/upload", {
+  const r = await fetch(apiUrl("/api/upload"), {
     method: "POST",
     headers: apiHeaders({ "Content-Type": "application/octet-stream", "x-filename": encodeURIComponent(file.name || "media.bin") }),
     body: file,
@@ -1178,7 +1721,7 @@ async function uploadForJob(file){
 }
 async function runServerJob(doc, file, cfg){
   const key = await uploadForJob(file);
-  const r = await fetch("/api/jobs/transcribe", {
+  const r = await fetch(apiUrl("/api/jobs/transcribe"), {
     method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ media: key, config: cfg }),
   });
@@ -1190,9 +1733,11 @@ async function runServerJob(doc, file, cfg){
     if(st.status === "done") return st.result;
     if(st.status === "error") throw new Error(st.error || "服务端转写失败");
     setProcStep(st.stage || "服务端转写中…",
-      "服务端异步处理 · " + st.done + "/" + st.total + " 段<br>任务在服务端执行，切换页面或最小化不会中断");
+      "服务端异步处理 · " + (st.total ? "已转写 " + st.done + "/" + st.total + " 段" : "正在准备音频…")
+      + "<br>任务在服务端执行，切换页面或最小化不会中断");
+    setProcPct(st.percent);
     if(transcribeAbort){
-      try { await fetch("/api/jobs/cancel", { method:"POST", headers: apiHeaders({"Content-Type":"application/json"}), body: JSON.stringify({ job: j.job }) }); } catch(e){}
+      try { await fetch(apiUrl("/api/jobs/cancel"), { method:"POST", headers: apiHeaders({"Content-Type":"application/json"}), body: JSON.stringify({ job: j.job }) }); } catch(e){}
       throw new Error("已中止");
     }
     await sleep(1500);
@@ -1375,8 +1920,9 @@ function finishProcessing(real){
   stopProcTimer();
   renderTranscript(""); renderMinutes();
   $("qaThreads").innerHTML = "";
-  addQA("ai", "本篇为真实转写结果 ✓ 可以问我总结要点、查找原文内容（本地检索）。");
+  addQA("ai", "本篇为真实转写结果 ✓ 可以问我总结要点、查找原文内容。");
   toast("真实转写完成 ✓");
+  genMinutes();     /* 配了大模型就顺手生成纪要；没配则安静地留本地简版 */
 }
 
 /* ============ 初始化：从本地恢复历史记录 + 文件夹 ============ */
@@ -1413,6 +1959,17 @@ function finishProcessing(real){
   } catch(e){ console.error("恢复历史记录失败", e); }
   renderList();
   refreshGear();
+  startModelChip();
   loadWatchConfig();
+  /* 手机 App 启动即自动连电脑：先验已存地址/Tailscale，再扫描当前网段；找不到才弹设置 */
+  if (isNativeApp()) {
+    setTimeout(async () => {
+      /* 优先：剪贴板里有配对二维码内容时直接填入，跳过扫描 */
+      const fromQr = await applyQrFromClipboard();
+      if (fromQr) return;
+      const ok = await connectToServer(false);
+      if (!ok) { openSettings(); toast("未找到电脑：点「自动寻找电脑」，或确认电脑已运行 AI带你看视频", 7000); }
+    }, 600);
+  }
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => { });
 })();

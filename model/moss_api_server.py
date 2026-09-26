@@ -15,17 +15,23 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
-sys.stdout.reconfigure(line_buffering=True)
-sys.stderr.reconfigure(line_buffering=True)
+# Windows 控制台默认 GBK，日志里的中文/符号会让 print 直接抛 UnicodeEncodeError
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 logging.basicConfig(
     filename=os.path.join(_SCRIPT_DIR, "moss_server.log"),
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
+    encoding="utf-8",
 )
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -44,53 +50,98 @@ MAX_TOKENS = 5120
 _model = None
 _processor = None
 
-# 加载进度（供前端轮询显示百分比）
-_progress = {"percent": 0, "msg": "正在启动…"}
+# ---------- 加载进度 ----------
+# 每个阶段只在"真的做完了"才跳到下一个锚点；锚点之间按已耗时/预期耗时插值，
+# 且封顶 0.92，所以数字会一直爬但永远不会提前谎报阶段完成。
+#   (锚点, 本段上限, 预期秒数, 文案)
+_PHASES = {
+    "starting":  (0,  8,  6.0, "正在启动模型服务…"),
+    "importing": (8,  26, 15.0, "正在导入 AI 引擎…"),
+    "device":    (26, 32, 5.0, "正在检测计算设备…"),
+    "weights":   (32, 88, 50.0, "正在加载语音模型权重…"),
+    "processor": (88, 96, 6.0, "正在加载音频处理器…"),
+}
+
+_state = {
+    "phase": "starting", "msg": _PHASES["starting"][3],
+    "base": 0, "ceiling": 8, "expect": 6.0, "t_start": time.time(),
+    "ready": False, "failed": False, "error": "",
+}
 
 
-def _set_progress(percent, msg):
-    _progress["percent"] = percent
-    _progress["msg"] = msg
+def _set_phase(key):
+    base, ceiling, expect, msg = _PHASES[key]
+    _state.update(phase=key, base=base, ceiling=ceiling, expect=expect,
+                  msg=msg, t_start=time.time())
+
+
+def _mark_ready():
+    _state.update(phase="ready", base=100, ceiling=100, expect=0.0,
+                  msg="模型就绪", ready=True, failed=False, error="", t_start=time.time())
+
+
+def _mark_failed(exc):
+    # 不写 percent=100：失败和成功必须是两个可区分的状态
+    _state.update(phase="failed", msg="模型加载失败", failed=True,
+                  error=str(exc).strip()[:300] or exc.__class__.__name__)
+
+
+def _snapshot():
+    """对外进度快照：只暴露前端需要的字段，percent 单调不回退。"""
+    if _state["ready"]:
+        percent = 100
+    elif _state["failed"]:
+        percent = _state["base"]
+    else:
+        base, ceiling, expect = _state["base"], _state["ceiling"], _state["expect"]
+        frac = 0.92 if expect <= 0 else min(0.92, (time.time() - _state["t_start"]) / expect)
+        percent = int(min(ceiling, base + (ceiling - base) * frac))
+    return {"percent": percent, "phase": _state["phase"], "msg": _state["msg"],
+            "ready": _state["ready"], "failed": _state["failed"], "error": _state["error"]}
 
 
 def _log(msg):
-    print(msg, flush=True)
-    logging.info(msg)
+    # 日志本身绝不能成为压垮加载线程的原因（历史上 ✅ 就是这样把线程打崩的）
+    try:
+        print(msg, flush=True)
+    except Exception:
+        try:
+            print(str(msg).encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:
+            pass
+    try:
+        logging.info(msg)
+    except Exception:
+        pass
 
 
-def _fake_progress(end_p):
-    """主模型加载期间，缓慢递增进度，让前端看到数字持续变化"""
-    p = _progress["percent"]
-    while p < end_p and _model is None:
-        time.sleep(0.4)
-        p += 1
-        _progress["percent"] = p
+_load_lock = threading.Lock()
 
 
 def _load_model():
     global _model, _processor
-    if _model is not None:
-        return
-    _set_progress(5, "正在导入 AI 引擎…")
-    from transformers import AutoModelForCausalLM, AutoProcessor
-    from moss_transcribe_diarize.inference_utils import resolve_device
+    with _load_lock:
+        if _model is not None and _processor is not None:
+            return
+        _state.update(failed=False, error="")
+        _set_phase("importing")
+        from transformers import AutoModelForCausalLM, AutoProcessor
+        from moss_transcribe_diarize.inference_utils import resolve_device
 
-    _set_progress(10, "正在检测计算设备…")
-    device = resolve_device("auto")
-    _log(f"[MOSS] 设备: {device} · 加载模型: {MODEL_ID}")
+        _set_phase("device")
+        device = resolve_device("auto")
+        _log(f"[MOSS] 设备: {device} · 加载模型: {MODEL_ID}")
 
-    _set_progress(15, "正在加载语音模型，首次约 20~40 秒…")
-    import threading
-    threading.Thread(target=_fake_progress, args=(85,), daemon=True).start()
-    _model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, trust_remote_code=True, dtype="auto"
-    ).to(device)
+        _set_phase("weights")
+        _model = AutoModelForCausalLM.from_pretrained(
+            MODEL_ID, trust_remote_code=True, dtype="auto"
+        ).to(device)
 
-    _set_progress(90, "正在加载处理器…")
-    _processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
+        _set_phase("processor")
+        _processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
 
-    _set_progress(100, "模型就绪")
-    _log("[MOSS] 模型就绪 ✅")
+        _mark_ready()
+        _log("[MOSS] 模型就绪")
 
 
 def _parse_segments(text):
@@ -113,14 +164,16 @@ def _parse_segments(text):
 
 @app.get("/health")
 def health():
-    """健康检查：模型是否已加载就绪"""
-    return {"ready": _model is not None, "progress": _progress}
+    """健康检查：模型是否已加载就绪（START.bat 靠 ready 判断）"""
+    snap = _snapshot()
+    return {"ready": _model is not None,
+            "progress": {"percent": snap["percent"], "msg": snap["msg"]}}
 
 
 @app.get("/progress")
 def progress():
-    """加载进度：前端启动页轮询此接口显示百分比"""
-    return _progress
+    """加载进度：ready / failed 让前端能区分「加载完成」和「加载失败」"""
+    return _snapshot()
 
 
 @app.post("/v1/audio/transcriptions")
@@ -137,6 +190,7 @@ def transcribe(
         _load_model()
     except Exception as e:
         _log(f"[MOSS] 模型加载失败: {e}\n{traceback.format_exc()}")
+        _mark_failed(e)
         raise HTTPException(status_code=500, detail=f"模型加载失败: {e}")
 
     ext = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
@@ -200,9 +254,9 @@ if __name__ == "__main__":
     def _load_in_background():
         try:
             _load_model()
-        except Exception as e:
+        except BaseException as e:
             _log(f"[MOSS] 模型加载失败: {e}\n{traceback.format_exc()}")
-            _set_progress(100, f"模型加载失败：{e}")
+            _mark_failed(e)
 
     threading.Thread(target=_load_in_background, daemon=True).start()
     uvicorn.run(app, host=args.host, port=args.port)

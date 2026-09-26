@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#ffffff">
+<title>AI带你看视频</title>
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<script src="/jsQR.js"></script>
+<link rel="stylesheet" href="/mobile.css">
+</head>
+<body>
+
+<!-- ===== 下载进度细条（吸在底部导航上方，点按回到导入弹窗） ===== -->
+<div id="dlBar" class="hidden" onclick="openAddSheet()">
+  <div class="dlbar-text" id="dlBarText">正在解析链接…</div>
+  <div class="dlbar-track"><div class="dlbar-fill" id="dlBarFill"></div></div>
+</div>
+
+<!-- ================= 视图：记录（首页） ================= -->
+<main id="view-home" class="view">
+  <header class="appbar">
+    <div class="appbar-logo">
+      <div class="logo-mark">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+      </div>
+      <span class="appbar-name">AI带你看视频</span>
+    </div>
+    <button class="conn-chip off" id="connChip" onclick="gotoSettings()">● 未连接</button>
+  </header>
+
+  <div class="page-pad">
+    <div class="search-row">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="homeSearch" placeholder="搜索标题或转写内容" autocomplete="off">
+    </div>
+    <div id="homeList" class="doc-list"></div>
+  </div>
+
+  <button id="fab" onclick="openAddSheet()" aria-label="从链接导入">
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+  </button>
+</main>
+
+<!-- ================= 视图：详情（全屏，无底部导航） ================= -->
+<main id="view-detail" class="view hidden">
+  <header class="appbar">
+    <button class="icon-btn" onclick="backToHome()" aria-label="返回">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+    </button>
+    <div class="appbar-title-text" id="dTitle">—</div>
+    <button class="icon-btn" onclick="openDetailActions()" aria-label="更多">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+    </button>
+  </header>
+
+  <div class="player-wrap" id="playerWrap"></div>
+
+  <div class="d-meta" id="dMeta"></div>
+
+  <nav class="seg" id="dTabs">
+    <button class="seg-btn active" data-pane="transcript" onclick="switchPane(this)">转写</button>
+    <button class="seg-btn" data-pane="minutes" onclick="switchPane(this)">AI纪要</button>
+    <button class="seg-btn" data-pane="qa" onclick="switchPane(this)">AI问答</button>
+  </nav>
+
+  <section class="pane" id="pane-transcript">
+    <div class="tx-search">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="txSearch" placeholder="搜索转写内容" autocomplete="off" oninput="doHighlight(this.value)">
+    </div>
+    <div id="txList"></div>
+  </section>
+
+  <section class="pane hidden" id="pane-minutes"></section>
+
+  <section class="pane pane-qa hidden" id="pane-qa">
+    <div class="qa-threads" id="qaThreads"></div>
+    <div class="qa-quick">
+      <span class="qa-chip" onclick="askAI('帮我总结要点')">总结要点</span>
+      <span class="qa-chip" onclick="askAI('这篇文章讲了什么？')">讲了什么</span>
+    </div>
+    <div class="qa-input">
+      <input id="qaInput" placeholder="向 AI 提问（基于转写原文检索）" onkeydown="if(event.key==='Enter')askAI()">
+      <button class="qa-send" onclick="askAI()" aria-label="发送">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+      </button>
+    </div>
+  </section>
+</main>
+
+<!-- ================= 视图：缓存 ================= -->
+<main id="view-cache" class="view hidden">
+  <header class="appbar">
+    <div class="appbar-title-text">缓存管理</div>
+  </header>
+  <div class="page-pad">
+    <div class="usage-card">
+      <div class="usage-num" id="cacheUsage">…</div>
+      <div class="usage-tip">视频保存在手机本地，删除后仅影响手机回放，电脑端视频与转写结果不受影响</div>
+    </div>
+    <div id="cacheList" class="doc-list"></div>
+    <button class="btn-danger-wide hidden" id="btnPurge" onclick="purgeMedia()">清理全部视频缓存</button>
+  </div>
+</main>
+
+<!-- ================= 视图：设置 ================= -->
+<main id="view-settings" class="view hidden">
+  <header class="appbar">
+    <div class="appbar-title-text">设置</div>
+  </header>
+  <div class="page-pad">
+
+    <div class="set-card">
+      <div class="set-card-title">电脑连接</div>
+      <div class="conn-state" id="setConnState">检查中…</div>
+      <div class="btn-row">
+        <button class="btn-primary" onclick="connectToServer(true)">自动寻找电脑</button>
+        <button class="btn-secondary" onclick="scanQrAndConnect()">扫码配对</button>
+      </div>
+      <div class="cfg-row">
+        <label>服务器地址（手动兜底）</label>
+        <input id="cfgServerAddr" placeholder="http://192.168.x.x:3210" inputmode="url" autocapitalize="off">
+      </div>
+      <button class="btn-secondary btn-block" onclick="testServerAddr()">测试连接并保存</button>
+      <details class="scanlog">
+        <summary>连接日志</summary>
+        <div id="srvScanLog"></div>
+      </details>
+    </div>
+
+    <div class="set-card">
+      <div class="set-card-title">访问令牌</div>
+      <div class="cfg-row">
+        <input id="cfgProxyToken" type="password" placeholder="仅电脑开启公网访问时需要，一般留空">
+      </div>
+      <div class="set-hint">家庭 Wi-Fi 与 Tailscale 直连无需令牌；扫码配对会自动填入。</div>
+    </div>
+
+    <details class="set-card set-fold">
+      <summary>高级 · 转写接口</summary>
+      <div class="set-hint">默认使用电脑本地的 MOSS 大模型，无需修改。接云端转写时才需要改。</div>
+      <div class="cfg-row">
+        <label>接口地址（Base URL）</label>
+        <input id="cfgBase" placeholder="http://127.0.0.1:8000/v1" autocapitalize="off">
+      </div>
+      <div class="cfg-row">
+        <label>API Key</label>
+        <input id="cfgKey" type="password" placeholder="本地服务留空即可">
+      </div>
+      <div class="cfg-row">
+        <label>模型名称</label>
+        <input id="cfgModel" placeholder="本地服务留空即可">
+      </div>
+      <button class="btn-primary btn-block" onclick="saveTranscribeCfg()">保存转写配置</button>
+    </details>
+
+    <button class="set-card set-row" onclick="gotoCache()">
+      <div>
+        <div class="set-card-title">缓存管理</div>
+        <div class="set-hint" id="setCacheUsage">…</div>
+      </div>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+    </button>
+
+    <button class="set-card set-row hidden" id="rowDesktop" onclick="useDesktopUI()">
+      <div>
+        <div class="set-card-title">使用桌面版界面</div>
+        <div class="set-hint">切换回完整电脑版网页（功能更全，但不适配手机）</div>
+      </div>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+    </button>
+
+    <div class="about">AI带你看视频 <span id="appVer"></span><br>电脑负责下载与转写，手机仅作远程客户端</div>
+  </div>
+</main>
+
+<!-- ================= 底部导航 ================= -->
+<nav id="bottomNav">
+  <button class="nav-btn active" data-view="home" onclick="switchView('home')">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+    <span>记录</span>
+  </button>
+  <button class="nav-btn" data-view="cache" onclick="switchView('cache')">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 3 21 8 3 8"/><path d="M4.5 8v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8"/><line x1="10" y1="13" x2="14" y2="13"/></svg>
+    <span>缓存</span>
+  </button>
+  <button class="nav-btn" data-view="settings" onclick="switchView('settings')">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    <span>设置</span>
+  </button>
+</nav>
+
+<!-- ================= 底部弹窗：从链接导入 ================= -->
+<div class="sheet-mask hidden" id="maskAdd" onclick="if(event.target===this)closeAddSheet()">
+  <div class="sheet" id="sheetAdd">
+    <div class="sheet-grab"></div>
+    <div class="sheet-title">从链接导入视频</div>
+    <div class="cfg-row">
+      <input id="urlInput" placeholder="粘贴链接或整段分享文案" inputmode="url" autocapitalize="off"
+             oninput="onUrlInput()" onkeydown="if(event.key==='Enter')confirmUrlImport()">
+    </div>
+    <div class="cfg-row">
+      <label>Cookie 来源（抖音等需登录的站点才用得上）</label>
+      <select id="urlCookie">
+        <option value="">自动（cookies.txt / 无需登录的站点）</option>
+        <option value="edge">电脑 Edge 浏览器 Cookie</option>
+        <option value="chrome">电脑 Chrome 浏览器 Cookie</option>
+      </select>
+    </div>
+    <div id="addProg" class="add-prog hidden">
+      <div class="add-prog-text" id="addProgText">正在解析链接…</div>
+      <div class="dlbar-track dark"><div class="dlbar-fill" id="addProgFill"></div></div>
+    </div>
+    <button class="btn-primary btn-block btn-lg" id="btnSubmitUrl" onclick="confirmUrlImport()">交给电脑下载并转写</button>
+    <div class="set-hint">由电脑上的 yt-dlp 下载完整视频并自动转写，手机可锁屏，完成后自动出现在记录里。<br>需要登录的内容请让电脑先登录，或把 cookies.txt 放到电脑项目目录。</div>
+  </div>
+</div>
+
+<!-- ================= 底部弹窗：通用操作菜单 ================= -->
+<div class="sheet-mask hidden" id="maskActions" onclick="if(event.target===this)closeActionSheet()">
+  <div class="sheet" id="sheetActions"></div>
+</div>
+
+<div class="toast" id="toastEl"></div>
+
+<script src="/mobile-cache.js"></script>
+<script src="/mobile-app.js"></script>
+</body>
+</html>

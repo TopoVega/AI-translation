@@ -14,6 +14,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
+const { guardProxyURL, redirectBlocked } = require("./net-guard");
+const ai = require("./ai");
 
 const PORT = process.env.PORT || 3210;
 /* 只监听回环地址：禁止局域网 / 公网直连本服务（此前默认绑定 0.0.0.0，属于配置失误） */
@@ -35,8 +37,11 @@ const MIME = {
 /* ---------- 可写目录与工具目录（兼容 dev / node 独立运行 / Electron 打包） ---------- */
 // 下载目录必须可写：Electron 打包后 __dirname 在只读的 app.asar 内，故统一放系统临时目录。
 const DL_DIR = path.join(os.tmpdir(), "ai-translation-downloads");
-function ensureDLDir() {
-  try { fs.mkdirSync(DL_DIR, { recursive: true }); } catch (e) {}
+/* 手机发起的下载单独归到 phone/ 子目录：电脑只是替手机跑腿，
+   手机缓存完成后这份就是纯负担，要能一键丢掉且不碰电脑自己导入的东西。 */
+const PHONE_DIR = path.join(DL_DIR, "phone");
+function ensureDLDir(dir) {
+  try { fs.mkdirSync(dir || DL_DIR, { recursive: true }); } catch (e) {}
 }
 
 /* ---------- 监听目录白名单 ----------
@@ -64,6 +69,14 @@ function isAllowedWatchDir(dir) {
    服务本身无任何鉴权，因此除「只监听回环」外，还要挡住来自任意网站的跨站请求
    （DNS-rebinding / CSRF）：带 Origin 头且非本机来源的请求一律 403。 */
 const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+/* 手机 App 的 WebView 源是 http://localhost，跨源访问本机服务时必须回显 CORS 头，
+   否则 API 之外的流式媒体响应会被浏览器拦截 */
+function corsHeaders(origin) {
+  if (origin && (LOCAL_ORIGIN.test(origin) || ALLOWED_ORIGINS.has(origin))) {
+    return { "Access-Control-Allow-Origin": origin, "Vary": "Origin" };
+  }
+  return {};
+}
 const ALLOWED_ORIGINS = new Set(String(process.env.ALLOWED_ORIGINS || "")
   .split(",").map(s => s.trim()).filter(Boolean));
 function allowedOrigin(origin, requestHost) {
@@ -90,9 +103,78 @@ function tokenFrom(req) {
   if (/^Bearer\s+/i.test(a)) return a.replace(/^Bearer\s+/i, "").trim();
   try { return new URL(req.url, "http://localhost").searchParams.get("token") || ""; } catch (e) { return ""; }
 }
+/* 本机请求免令牌：exe 内置手机连接后默认启用令牌，
+   电脑上的浏览器 / Electron 同源访问不应被自己挡住 */
+function isLocalReq(req) {
+  const ra = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+  return ra === "127.0.0.1" || ra === "::1";
+}
+/* 私有网段（RFC1918 + CGNAT/Tailscale 100.64/10 + 链路本地）免令牌：
+   手机 App 连进家里 Wi-Fi 或 Tailscale 后自动发现、直接使用，无需抄令牌；
+   公网来源仍然必须携带令牌（防公网扫描滥用）。 */
+const PRIVATE_NET = /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+function isPrivateReq(req) {
+  const ra = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+  return PRIVATE_NET.test(ra);
+}
 function authorized(req) {
   if (!AUTH_TOKEN) return true;
+  if (isLocalReq(req) || isPrivateReq(req)) return true;
   return tokenFrom(req) === AUTH_TOKEN;
+}
+
+/* ---------- 转发地址安全（SSRF 防护）----------
+   实现抽到 net-guard.js，转写上游与 AI 上游共用同一道守卫（两处都拿客户端传来的地址发请求）。 */
+
+/* ---------- 手机连接信息（电脑端设置页显示，供抄到手机） ----------
+   令牌只回给本机请求——远端拿到令牌就失去了令牌的意义 */
+const TAILSCALE_V4 = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
+function lanInfo(req) {
+  const lanIPs = [];
+  const tailscaleIPs = [];
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const it of (list || [])) {
+      if (it.family !== "IPv4" || it.internal) continue;
+      if (/^(169\.254|0\.)/.test(it.address)) continue; /* 链路本地/未指定地址无意义 */
+      (TAILSCALE_V4.test(it.address) ? tailscaleIPs : lanIPs).push(it.address);
+    }
+  }
+  return {
+    app: "ai-tingji-video",   /* 手机端扫描时凭此识别本服务 */
+    host: HOST, port: PORT,
+    lan: HOST === "0.0.0.0" || HOST === "::",
+    tokenRequired: !!AUTH_TOKEN,
+    token: isLocalReq(req) ? AUTH_TOKEN : "",
+    lanIPs, tailscaleIPs
+  };
+}
+
+/* ---------- 模型服务状态灯 ----------
+   浏览器模式（START.bat）打开页面时完全看不见模型是死是活：加载失败页面照样能用，
+   用户只能等第一次转写报 500。这里把本机模型服务的 /progress 转述给前端。
+   地址固定取自环境变量，不接受请求里传来的 URL —— 否则就是一个内网 SSRF 入口。 */
+const MOSS_URL = String(process.env.AI_TINGJI_MOSS_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
+async function modelStatus() {
+  try {
+    const r = await fetch(MOSS_URL + "/progress", { signal: AbortSignal.timeout(1500) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return { reachable: true, ready: false, failed: true, percent: 0, msg: "模型服务响应异常 (HTTP " + r.status + ")" };
+    return {
+      reachable: true,
+      ready: !!j.ready,
+      failed: !!j.failed,
+      percent: Number(j.percent) || 0,
+      phase: j.phase || "",
+      msg: j.msg || "",
+      error: j.error || "",
+    };
+  } catch (e) {
+    return {
+      reachable: false, ready: false, failed: false, percent: 0,
+      msg: "模型服务未启动",
+      error: (e && e.name === "TimeoutError") ? "探测超时" : "",
+    };
+  }
 }
 
 /* ---------- 媒体登记表：不透明 key -> 绝对路径（下载文件 与 监听目录文件统一走 /media/<key>） ---------- */
@@ -156,6 +238,21 @@ function saveWatchConfig() {
   try { fs.writeFileSync(WATCH_FILE, JSON.stringify(WATCH, null, 2)); } catch (e) {}
 }
 function defaultDownloadDir() { return path.join(os.homedir(), "Downloads"); }
+/* 探测日志：手机 App 自动发现电脑时每个候选地址都会请求 /api/lan/info，
+   落盘记录可以判断"手机的扫描到底有没有到达这台电脑"（网络层 vs 应用层问题） */
+const PROBE_LOG = path.join(path.dirname(WATCH_FILE), "lan-probes.log");
+function logProbe(req) {
+  try {
+    const ra = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+    const ua = String(req.headers["user-agent"] || "").slice(0, 60).replace(/\s+/g, " ");
+    const line = new Date().toISOString() + "  from=" + ra + "  ua=" + ua + "\n";
+    let txt = "";
+    try { txt = fs.readFileSync(PROBE_LOG, "utf8"); } catch (e) {}
+    txt = (txt + line).split("\n").filter(Boolean).slice(-300).join("\n") + "\n";
+    fs.mkdirSync(path.dirname(PROBE_LOG), { recursive: true });
+    fs.writeFileSync(PROBE_LOG, txt);
+  } catch (e) { /* 诊断日志失败不影响服务 */ }
+}
 const WATCH_EXT = new Set(["mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "m4a", "mp3", "wav", "aac", "flac", "ogg"]);
 const INGESTED = new Set(Array.isArray(WATCH.ingested) ? WATCH.ingested : []);   // 已导入标记（持久化，避免重启重复导入）
 function rememberIngested(tag) {
@@ -206,10 +303,7 @@ function sendJSON(res, status, obj) {
     "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
   };
   /* 仅对本机来源回显 Origin；不再使用通配 "*"，避免任意站点读取响应 */
-  if (res.__origin && LOCAL_ORIGIN.test(res.__origin)) {
-    headers["Access-Control-Allow-Origin"] = res.__origin;
-    headers["Vary"] = "Origin";
-  }
+  Object.assign(headers, corsHeaders(res.__origin));
   res.writeHead(status, headers);
   res.end(body);
 }
@@ -232,7 +326,10 @@ function streamMedia(req, res, key) {
     const guess = path.join(DL_DIR, path.basename(key));
     if (guess.startsWith(DL_DIR) && fs.existsSync(guess)) file = guess;
   }
-  if (!file || !fs.existsSync(file)) { res.writeHead(404); return res.end("Not Found"); }
+  if (!file || !fs.existsSync(file)) {
+    res.writeHead(404, corsHeaders(res.__origin));
+    return res.end("Not Found");
+  }
   const total = fs.statSync(file).size;
   const type = MIME[path.extname(file).toLowerCase()] || "application/octet-stream";
   const range = req.headers.range;
@@ -242,14 +339,14 @@ function streamMedia(req, res, key) {
     let end = m && m[2] ? parseInt(m[2], 10) : total - 1;
     if (isNaN(start) || start < 0) start = 0;
     if (isNaN(end) || end >= total) end = total - 1;
-    res.writeHead(206, {
+    res.writeHead(206, Object.assign({
       "Content-Type": type, "Accept-Ranges": "bytes",
       "Content-Range": `bytes ${start}-${end}/${total}`,
       "Content-Length": end - start + 1,
-    });
+    }, corsHeaders(res.__origin)));
     fs.createReadStream(file, { start, end }).pipe(res);
   } else {
-    res.writeHead(200, { "Content-Type": type, "Content-Length": total, "Accept-Ranges": "bytes" });
+    res.writeHead(200, Object.assign({ "Content-Type": type, "Content-Length": total, "Accept-Ranges": "bytes" }, corsHeaders(res.__origin)));
     fs.createReadStream(file).pipe(res);
   }
 }
@@ -279,10 +376,12 @@ function probeMeta(url, cargs) {
   });
 }
 
-function startDownload(url, meta, job, cargs) {
+function startDownload(url, meta, job, cargs, dir) {
   cargs = cargs || [];
-  ensureDLDir();
-  const outTpl = path.join(DL_DIR, "%(id)s.%(ext)s");
+  const base = dir || DL_DIR;
+  job.dir = base;
+  ensureDLDir(base);
+  const outTpl = path.join(base, "%(id)s.%(ext)s");
   const args = [
     "--no-playlist",
     "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
@@ -314,28 +413,28 @@ function startDownload(url, meta, job, cargs) {
   p.stderr.on("data", d => { errtail += d.toString("utf8"); });
 
   p.on("error", e => { job.status = "error"; job.error = "无法启动 yt-dlp：" + e.message; });
-  p.on("close", code => {
-    const finalFile = (meta.id || "").replace(/[^\w.-]/g, "_") + ".mp4";
-    const abs = path.join(DL_DIR, finalFile);
-    if (code === 0 && fs.existsSync(abs)) {
-      job.percent = 100;
-      job.status = "done";
-      job.file = "/media/" + registerMedia(abs);
-    } else {
+  p.on("close", async code => {
+    if (code !== 0) {
       job.status = "error";
-      // 若标准 id.mp4 未命中，兜底找目录里最新的 mp4
-      try {
-        const cands = fs.readdirSync(DL_DIR).filter(f => f.toLowerCase().endsWith(".mp4"))
-          .map(f => ({ f, t: fs.statSync(path.join(DL_DIR, f)).mtimeMs }))
-          .sort((a, b) => b.t - a.t);
-        if (cands[0] && code === 0) {
-          job.percent = 100; job.status = "done"; job.file = "/media/" + registerMedia(path.join(DL_DIR, cands[0].f));
-          return;
-        }
-      } catch (e) {}
       const last = errtail.split(/\r?\n/).map(s => s.trim()).filter(Boolean).slice(-1)[0];
       job.error = last || ("yt-dlp 退出码 " + code);
+      return;
     }
+    /* 优先取预期的 id.mp4；站点改了 id 时兜底取本任务目录里最新的 mp4
+       （必须限定在 base，否则手机任务失败时可能捡到电脑导入的片子） */
+    let abs = path.join(base, (meta.id || "").replace(/[^\w.-]/g, "_") + ".mp4");
+    if (!fs.existsSync(abs)) {
+      try {
+        const cands = fs.readdirSync(base).filter(f => f.toLowerCase().endsWith(".mp4"))
+          .map(f => ({ f, t: fs.statSync(path.join(base, f)).mtimeMs }))
+          .sort((a, b) => b.t - a.t);
+        abs = cands[0] ? path.join(base, cands[0].f) : "";
+      } catch (e) { abs = ""; }
+    }
+    if (!abs || !fs.existsSync(abs)) { job.status = "error"; job.error = "下载结束但找不到成品文件"; return; }
+    const bad = await checkComplete(abs, meta.duration);
+    if (bad) { job.status = "error"; job.error = bad; return; }
+    job.percent = 100; job.status = "done"; job.file = "/media/" + registerMedia(abs);
   });
 }
 
@@ -352,8 +451,10 @@ const TRANSCRIBE_JOBS = {};
 function newTranscribeJob() {
   const id = "tr_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   TRANSCRIBE_JOBS[id] = {
-    id, status: "queued", stage: "排队中", percent: 0,
-    done: 0, total: 0, result: null, error: null, cancel: false, startedAt: Date.now(),
+    id, status: "queued", phase: "queued", stage: "排队中", percent: 0,
+    done: 0, total: 0, result: null, error: null, cancel: false,
+    startedAt: Date.now(), phaseStartedAt: Date.now(), segStartedAt: 0,
+    segRateMsPerSec: segRateHistory, segSec: 0,
   };
   const keys = Object.keys(TRANSCRIBE_JOBS);
   if (keys.length > 20) { for (const k of keys.slice(0, keys.length - 20)) delete TRANSCRIBE_JOBS[k]; }
@@ -364,6 +465,7 @@ function newTranscribeJob() {
 const JOB_QUEUE = [];
 let jobRunning = false;
 function enqueueTranscribeJob(job, file, cfg) {
+  job.inputFile = file;        /* 清理缓存时要靠它判断文件是否正在被转写 */
   JOB_QUEUE.push({ job, file, cfg });
   pumpJobs();
 }
@@ -411,6 +513,25 @@ async function probeDuration(file) {
   const d = parseFloat(String(out).trim());
   return isFinite(d) && d > 0 ? d : 0;
 }
+/* 下载完整性校验：yt-dlp 退出码 0 + 文件存在，并不等于内容完整。
+   CDN 掐线、分片丢失都会留下一个能创建但缺尾巴的文件；实测截断的 mp4 会让
+   ffprobe 直接以 "moov atom not found" 非零退出，所以「解析失败」本身就是残缺信号，
+   不能当成「无法判断」放过去——否则手机缓存到的永远是源头就残缺的片子。 */
+const DUR_TOL_SEC = 3, DUR_TOL_RATIO = 0.02;
+async function checkComplete(abs, declaredSec) {
+  if (!abs || !fs.existsSync(abs)) return "下载结束但没有成品文件";
+  if (!fs.existsSync(ffprobeBin())) return "";        /* 工具缺失不该判文件死刑，交给后续步骤暴露 */
+  let actual = 0;
+  try { actual = await probeDuration(abs); }
+  catch (e) { return "视频文件无法解析（下载被截断或已损坏），请重试"; }
+  if (!actual) return "视频时长解析为 0，疑似下载不完整，请重试";
+  if (!(declaredSec > 0)) return "";                   /* 站点没给标称时长，无从比对 */
+  const tol = Math.max(DUR_TOL_SEC, declaredSec * DUR_TOL_RATIO);
+  if (actual < declaredSec - tol) {
+    return `下载不完整（实际 ${Math.round(actual)} 秒 / 页面标称 ${Math.round(declaredSec)} 秒），请重试`;
+  }
+  return "";
+}
 async function transcribeWav(cfg, wavPath) {
   const buf = fs.readFileSync(wavPath);
   const fd = new FormData();
@@ -421,19 +542,66 @@ async function transcribeWav(cfg, wavPath) {
   const headers = {};
   if (cfg.apiKey) headers.Authorization = "Bearer " + cfg.apiKey;
   const r = await fetch(cfg.baseURL + "/audio/transcriptions", {
-    method: "POST", headers, body: fd, signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
+    method: "POST", headers, body: fd, redirect: "manual",
+    signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
   });
+  if (redirectBlocked(r.status)) throw new Error("接口返回重定向，已按安全策略拒绝（否则可以借 302 跳进内网）");
   const text = await r.text();
   let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
   if (!r.ok) throw new Error(json.error?.message || json.message || json.raw || ("HTTP " + r.status));
   return json;
+}
+/* ---------- 转写进度：真实锚点 + 段内按耗时插值 ----------
+   一段 180 秒音频实测要跑 34~44 秒，只在段尾更新 percent 的话，
+   手机和电脑上的进度条就是几十秒才动一下；短视频 total=1 时更是从 2% 直接跳 100%。
+   所以 percent 改为「读取时计算」：锚点必须对应真实完成的阶段，锚点之间按已耗时
+   相对该段历史均值插值，并封顶 0.92，宁可慢慢爬也不提前谎报某段已完成。 */
+const PCT = {
+  queued: 2,
+  audio: 3, audioSpan: 9, audioExpectMs: 20000,   /* 提取音轨 3% → 12% */
+  seg: 12, segEnd: 96,                            /* 分段转写 12% → 96% */
+  /* 实测 MOSS 在 RTX 4060 上约 0.19~0.24 倍实时（180 秒音频跑 34~44 秒），
+     取 220 毫秒/音频秒 作为没有历史时的估计；跑过几段之后改用本任务的实测均值。 */
+  segRateMsPerSec: 220,
+};
+function segEstimateMs(job) {
+  const rate = job.segRateMsPerSec || PCT.segRateMsPerSec;
+  return Math.max(1000, rate * (job.segSec || JOB_SEG_SEC));
+}
+/* 实测速率跨任务、跨重启保留：否则服务一重启就"失忆"，
+   每个任务的第一段都按默认值估歪一次（机器慢的时候尤其明显）。 */
+let segRateHistory = Number(ai.metric("segRateMsPerSec")) || 0;
+function setJobPhase(job, phase, stage) {
+  job.phase = phase;
+  if (stage) job.stage = stage;
+  job.phaseStartedAt = Date.now();
+  if (phase === "audio") job.percent = PCT.audio;
+  /* 段内时钟单独一个字段：重试和「段刚完成、下一段还没开始」都不该让进度倒退 */
+  if (phase === "segment") { job.percent = PCT.seg; job.segStartedAt = Date.now(); }
+}
+function jobPercent(job) {
+  if (job.status === "done") return 100;
+  if (job.status === "error") return job.percent;   /* 停在最后一个真实锚点，不谎报 */
+  const elapsed = Date.now() - (job.phaseStartedAt || Date.now());
+  if (job.phase === "queued") return PCT.queued;
+  if (job.phase === "audio") {
+    return Math.floor(PCT.audio + PCT.audioSpan * Math.min(0.92, elapsed / PCT.audioExpectMs));
+  }
+  if (job.phase === "segment" && job.total > 0) {
+    const within = job.segStartedAt
+      ? Math.min(0.92, (Date.now() - job.segStartedAt) / segEstimateMs(job)) : 0;
+    const prog = Math.min(0.999, (job.done + within) / job.total);
+    return PCT.seg + Math.floor((PCT.segEnd - PCT.seg) * prog);
+  }
+  return job.percent;
 }
 async function runTranscribeJob(job, inputFile, cfg) {
   ensureDLDir();
   const tmpDir = fs.mkdtempSync(path.join(DL_DIR, "job_"));
   try {
     if (job.cancel) throw new Error("已中止");
-    job.status = "running"; job.stage = "提取音轨…"; job.percent = 2;
+    job.status = "running";
+    setJobPhase(job, "audio", "提取音轨…");
     const full = path.join(tmpDir, "full.wav");
     await runBin(ffmpegBin(), ["-y", "-i", inputFile, "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", full]);
     const dur = await probeDuration(full);
@@ -443,10 +611,13 @@ async function runTranscribeJob(job, inputFile, cfg) {
     let textAll = "", segsAll = [], anySeg = false;
     for (let i = 0; i < total; i++) {
       if (job.cancel) throw new Error("已中止");
-      job.stage = `AI 转写中 · 第 ${i + 1}/${total} 段…`;
+      /* 最后一段通常不足 180 秒，按本段真实长度估时间，否则短视频的进度会一路低估 */
+      job.segSec = Math.max(1, Math.min(JOB_SEG_SEC, dur - i * JOB_SEG_SEC));
+      setJobPhase(job, "segment", `AI 转写中 · 第 ${i + 1}/${total} 段…`);
       const seg = path.join(tmpDir, `seg${i + 1}.wav`);
       await runBin(ffmpegBin(), ["-y", "-i", full, "-ss", String(i * JOB_SEG_SEC), "-t", String(JOB_SEG_SEC), "-f", "wav", seg]);
       let j = null, lastErr = null;
+      const segT0 = Date.now();
       for (let a = 1; a <= 3; a++) {
         if (job.cancel) throw new Error("已中止");
         try { j = await transcribeWav(cfg, seg); break; }
@@ -456,6 +627,10 @@ async function runTranscribeJob(job, inputFile, cfg) {
         }
       }
       if (!j) throw lastErr || new Error("转写失败");
+      const rate = (Date.now() - segT0) / job.segSec;
+      job.segRateMsPerSec = job.segRateMsPerSec ? Math.round(job.segRateMsPerSec * 0.6 + rate * 0.4) : Math.round(rate);
+      segRateHistory = job.segRateMsPerSec;
+      ai.metric("segRateMsPerSec", segRateHistory);
       textAll += (j.text || "") + (j.text ? "\n" : "");
       if (j.segments && j.segments.length) {
         anySeg = true;
@@ -465,10 +640,11 @@ async function runTranscribeJob(job, inputFile, cfg) {
         }
       }
       job.done = i + 1;
-      job.percent = Math.round((i + 1) / total * 100);
+      job.segStartedAt = 0;
+      job.percent = PCT.seg + Math.floor((PCT.segEnd - PCT.seg) * job.done / job.total);
     }
     job.result = { text: textAll.trim(), segments: anySeg ? segsAll : null };
-    job.status = "done"; job.percent = 100; job.stage = "完成";
+    job.status = "done"; job.phase = "done"; job.percent = 100; job.stage = "完成";
     console.log(`[job ${job.id}] 完成 ${total} 段，${(job.result.text || "").length} 字符`);
   } catch (e) {
     job.status = "error"; job.error = e.message; job.stage = "失败";
@@ -478,19 +654,111 @@ async function runTranscribeJob(job, inputFile, cfg) {
   }
 }
 
+/* ---------- 手机端下载分目录管理 ----------
+   手机只是借电脑跑腿：视频最终会缓存到手机本地，电脑这份留着纯属负担。
+   所以手机来源的下载单独放 DL_DIR/phone，电脑自己导入的留在根目录，
+   互不影响，电脑侧可以一键清空。 */
+const PHONE_KEEP_MS = 180000;      /* 3 分钟内动过的文件视为正在用 */
+const MEDIA_EXT = /\.(mp4|m4v|mov|webm|mkv)$/i;
+function inUsePaths() {
+  const s = new Set();
+  for (const j of Object.values(JOBS)) {
+    if (j.status !== "probing" && j.status !== "downloading") continue;
+    const p = j.file ? resolveMedia(j.file) : null;
+    if (p) s.add(p);
+  }
+  for (const j of Object.values(TRANSCRIBE_JOBS)) {
+    if (j.status !== "queued" && j.status !== "running") continue;
+    if (j.inputFile) s.add(j.inputFile);
+  }
+  return s;
+}
+function phoneCacheStat() {
+  let files = [];
+  try {
+    files = fs.readdirSync(PHONE_DIR).filter(f => MEDIA_EXT.test(f)).map(f => {
+      const p = path.join(PHONE_DIR, f);
+      let size = 0, mtime = 0;
+      try { const st = fs.statSync(p); size = st.size; mtime = st.mtimeMs; } catch (e) {}
+      return { name: f, path: p, size, mtime };
+    });
+  } catch (e) {}
+  return { dir: PHONE_DIR, count: files.length, bytes: files.reduce((a, x) => a + x.size, 0), files };
+}
+function clearPhoneCache() {
+  const busy = inUsePaths(), now = Date.now();
+  const st = phoneCacheStat();
+  let removed = 0, bytes = 0, skipped = 0;
+  const skipDetail = [];
+  for (const x of st.files) {
+    if (busy.has(x.path)) { skipped++; skipDetail.push({ name: x.name, why: "in-use" }); continue; }
+    if (now - x.mtime < PHONE_KEEP_MS) { skipped++; skipDetail.push({ name: x.name, why: "too-recent" }); continue; }
+    try { fs.unlinkSync(x.path); removed++; bytes += x.size; }
+    catch (e) { skipped++; skipDetail.push({ name: x.name, why: e.code || "error" }); }
+  }
+  for (const k of Object.keys(MEDIA)) {        /* 登记表里的死链顺手清掉 */
+    try { if (!fs.existsSync(MEDIA[k])) delete MEDIA[k]; } catch (e) {}
+  }
+  console.log(`[phone-cache] 清理 ${removed} 个 / 释放 ${(bytes / 1048576).toFixed(1)}MB，跳过 ${skipped} 个`,
+    skipDetail.length ? JSON.stringify(skipDetail) : '');
+  return { removed, bytes, skipped, skipDetail };
+}
+/* 上次进程被强杀会留下 job_ 转写临时目录；新进程里不可能有在跑的任务，直接回收 */
+function purgeStaleJobDirs() {
+  try {
+    const now = Date.now();
+    const dirs = fs.readdirSync(DL_DIR).filter(d => d.startsWith("job_"));
+    let n = 0;
+    for (const d of dirs) {
+      const p = path.join(DL_DIR, d);
+      try { if (now - fs.statSync(p).mtimeMs > 600000) { fs.rmSync(p, { recursive: true, force: true }); n++; } } catch (e) {}
+    }
+    if (n) console.log(`[cleanup] 回收 ${n} 个残留转写目录`);
+  } catch (e) {}
+}
+
+/* ---------- AI 纪要异步任务 ----------
+   长视频要走分段 map-reduce，几十秒到几分钟，不能占着一次 HTTP 请求不放，
+   所以沿用转写任务那套「提交 → 轮询 → 段内进度」的形状。 */
+const AI_JOBS = {};
+function newAiJob() {
+  const id = "ai_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  AI_JOBS[id] = { id, status: "running", stage: "准备中…", percent: 1, done: 0, total: 0, result: null, error: null, startedAt: Date.now() };
+  const keys = Object.keys(AI_JOBS);
+  if (keys.length > 20) { for (const k of keys.slice(0, keys.length - 20)) delete AI_JOBS[k]; }
+  return AI_JOBS[id];
+}
+async function runAiMinutesJob(job, cfg, input, ip) {
+  try {
+    const minutes = await ai.generateMinutes(cfg, input, (done, total, stage) => {
+      job.done = done; job.total = total;
+      if (stage) job.stage = stage;
+      if (total > 0) job.percent = Math.min(96, Math.round(done / total * 96));
+    });
+    ai.quotaCommit("minutes", ip);
+    job.result = minutes; job.status = "done"; job.percent = 100; job.stage = "完成";
+    console.log(`[ai minutes ${job.id}] 完成：${(minutes.points || []).length} 要点 / ${(minutes.sections || []).length} 段`);
+  } catch (e) {
+    /* 失败不写 100%，percent 停在最后一个真实进度 */
+    job.status = "error"; job.error = e.message || "纪要生成失败"; job.stage = "失败";
+    console.log(`[ai minutes ${job.id}] 失败：${job.error}`);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   /* 同源守卫：所有请求（含静态文件）统一在此拦截跨站来源 */
   res.__origin = req.headers.origin || "";
   if (res.__origin && !allowedOrigin(res.__origin, req.headers.host)) {
     return sendJSON(res, 403, { error: "跨站请求已被拒绝：请配置 ALLOWED_ORIGINS" });
   }
+  /* OPTIONS 预检不携带凭据且不执行任何操作，先放行，避免公网场景 CORS 预检被 401 卡死 */
+  if (req.method === "OPTIONS") return sendJSON(res, 200, { ok: true });
   /* 静态页面必须先允许打开，否则用户无法进入设置页填写令牌；
-     API 与媒体资源仍强制令牌。 */
+     API 与媒体资源仍强制令牌（本机/私有网段免）。 */
   const protectedPath = req.url.startsWith("/api/") || req.url.startsWith("/media/");
   if (protectedPath && !authorized(req)) {
     return sendJSON(res, 401, { error: "需要访问令牌" });
   }
-  if (req.method === "OPTIONS") return sendJSON(res, 200, { ok: true });
 
   /* ---------- 发起下载 ---------- */
   if (req.method === "POST" && req.url === "/api/download") {
@@ -501,11 +769,14 @@ const server = http.createServer(async (req, res) => {
       if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
         return sendJSON(res, 400, { error: "请输入合法的视频链接（可直接粘贴整段分享文案）" });
       }
+      /* 非本机来源 = 手机（或远程）请求，落到 phone/ 子目录，便于电脑一键卸负担 */
+      const destDir = isLocalReq(req) ? DL_DIR : PHONE_DIR;
+      ensureDLDir(destDir);
 
       /* 桌面 Electron 优先使用内置浏览器抓抖音；手机/PWA 没有内置浏览器时，
          直接回退到 yt-dlp + cookies.txt / 浏览器 Cookie，手机只需粘贴链接即可。 */
       if (/douyin\.com|iesdouyin\.com/i.test(cleanUrl) && typeof global.__douyinFetcher === "function") {
-        const job = newJob(); job.status = "downloading"; job.percent = 2; job.stage = "正在打开视频页面…";
+        const job = newJob(); job.status = "downloading"; job.percent = 2; job.dir = destDir; job.stage = "正在打开视频页面…";
         sendJSON(res, 200, { job: job.id });
         const onProg = (pct, note) => {
           if (typeof pct === "number") job.percent = Math.max(2, Math.min(99, pct));
@@ -513,8 +784,10 @@ const server = http.createServer(async (req, res) => {
         };
         (async () => {
           try {
-            const r = await global.__douyinFetcher(cleanUrl, onProg);
+            const r = await global.__douyinFetcher(cleanUrl, onProg, destDir);
             job.title = r.title || ""; job.duration = r.duration || 0;
+            const bad = await checkComplete(resolveMedia(r.file), r.duration);
+            if (bad) { job.status = "error"; job.error = bad; job.stage = ""; return; }
             job.percent = 100; job.status = "done"; job.file = r.file; job.stage = "";
           } catch (e) { job.status = "error"; job.error = e.message; }
         })();
@@ -527,14 +800,14 @@ const server = http.createServer(async (req, res) => {
       const ALLOWED_BROWSER = ["chrome", "edge", "firefox", "brave", "chromium", "opera", "vivaldi", "safari"];
       const br = String(browser || "").toLowerCase();
       const cargs = ALLOWED_BROWSER.includes(br) ? ["--cookies-from-browser", br] : cookieArgs();
-      const job = newJob();
+      const job = newJob(); job.dir = destDir;
       sendJSON(res, 200, { job: job.id });
       // 异步执行：先探测元信息再下载，前端通过 status 轮询进度
       (async () => {
         try {
           const meta = await probeMeta(cleanUrl, cargs);
           job.title = meta.title; job.duration = meta.duration;
-          startDownload(cleanUrl, meta, job, cargs);
+          startDownload(cleanUrl, meta, job, cargs, destDir);
         } catch (e) {
           job.status = "error"; job.error = e.message;
         }
@@ -550,12 +823,99 @@ const server = http.createServer(async (req, res) => {
     const q = new URL(req.url, "http://localhost").searchParams;
     const job = JOBS[q.get("job")];
     if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
-    return sendJSON(res, 200, { status: job.status, percent: Math.round(job.percent), title: job.title, duration: job.duration, file: job.file, error: job.error, stage: job.stage || "" });
+    return sendJSON(res, 200, { status: job.status, percent: Math.round(job.percent), title: job.title, duration: job.duration, file: job.file, error: job.error, stage: job.stage || "", phone: job.dir === PHONE_DIR });
   }
 
   /* ---------- 监听目录：配置读写 & 拉取待导入 ---------- */
+  if (req.method === "GET" && req.url.startsWith("/api/lan/info")) {
+    logProbe(req);   /* 诊断：记录谁在探测本服务（手机自动发现是否到达电脑） */
+    return sendJSON(res, 200, lanInfo(req));
+  }
+
   if (req.method === "GET" && req.url.startsWith("/api/watch/config")) {
     return sendJSON(res, 200, { enabled: !!WATCH.enabled, dir: WATCH.dir || "", defaultDir: defaultDownloadDir() });
+  }
+  /* ---------- 本机模型服务状态（供 PC 端状态灯轮询） ---------- */
+  if (req.method === "GET" && req.url.startsWith("/api/model/status")) {
+    return sendJSON(res, 200, await modelStatus());
+  }
+
+  /* ---------- 手机端下载占用 / 一键清理 ---------- */
+  if (req.method === "GET" && req.url.startsWith("/api/phone/cache")) {
+    const st = phoneCacheStat();
+    return sendJSON(res, 200, { dir: st.dir, count: st.count, bytes: st.bytes });
+  }
+  /* 路由比较要剥掉查询串：withToken() 会把令牌拼在 ?token= 上，精确匹配会 404 */
+  if (req.method === "POST" && req.url.split("?")[0] === "/api/phone/cache/clear") {
+    /* 删除类操作不给局域网免令牌：私有网段免令牌是为了省抄令牌的麻烦，不该顺手能清库 */
+    if (AUTH_TOKEN && !isLocalReq(req)) return sendJSON(res, 401, { error: "清空手机端下载需在电脑本机操作" });
+    return sendJSON(res, 200, clearPhoneCache());
+  }
+
+  /* ---------- AI 纪要 / 问答（生成只在服务端一处，三端只渲染）---------- */
+  if (req.method === "GET" && req.url.startsWith("/api/ai/status")) {
+    return sendJSON(res, 200, ai.status());
+  }
+  if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/config") {
+    /* 写 Key 只允许本机：局域网能改配置就等于能拿走/换掉大模型账号 */
+    if (!isLocalReq(req)) return sendJSON(res, 403, { error: "AI 配置只能在电脑本机修改" });
+    try {
+      const raw = await readBody(req, 1);
+      return sendJSON(res, 200, ai.saveConfig(JSON.parse(raw.toString("utf8"))));
+    } catch (e) { return sendJSON(res, e.status || 500, { error: e.message }); }
+  }
+  if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/test") {
+    if (!isLocalReq(req)) return sendJSON(res, 403, { error: "连接测试只能在电脑本机发起" });
+    try {
+      return sendJSON(res, 200, await ai.testConnection());
+    } catch (e) { return sendJSON(res, e.status || 502, { error: e.message }); }
+  }
+  if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/minutes") {
+    const cfg = ai.config();
+    try {
+      if (!cfg.enabled) return sendJSON(res, 503, { error: "尚未配置大模型：请在电脑端「设置 → AI 能力」填写接口地址与 Key" });
+      const raw = await readBody(req, 1);
+      const input = JSON.parse(raw.toString("utf8"));
+      const ip = String(req.socket.remoteAddress || "?");
+      /* 先查缓存：命中不花钱，也就不该吃掉日配额（否则反复翻看会把额度耗光） */
+      const cached = ai.cachedMinutes(cfg, input);
+      if (cached) return sendJSON(res, 200, Object.assign({ ok: true, cached: true }, cached));
+      const denied = ai.quotaGuard(cfg, "minutes", ip);
+      if (denied) return sendJSON(res, 429, { error: denied });
+      if (String(input.transcript || "").length <= cfg.maxInChars) {
+        const minutes = await ai.generateMinutes(cfg, input);
+        ai.quotaCommit("minutes", ip);
+        return sendJSON(res, 200, Object.assign({ ok: true }, minutes));
+      }
+      const job = newAiJob();
+      sendJSON(res, 200, { job: job.id, async: true });
+      runAiMinutesJob(job, cfg, input, ip);
+      return;
+    } catch (e) {
+      return sendJSON(res, e.status || 500, { error: e.message || "纪要生成失败" });
+    }
+  }
+  if (req.method === "GET" && req.url.startsWith("/api/ai/minutes/status")) {
+    const q = new URL(req.url, "http://localhost").searchParams;
+    const job = AI_JOBS[q.get("job")];
+    if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
+    return sendJSON(res, 200, { status: job.status, stage: job.stage, percent: job.percent, done: job.done, total: job.total, result: job.result, error: job.error });
+  }
+  if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/ask") {
+    const cfg = ai.config();
+    try {
+      if (!cfg.enabled) return sendJSON(res, 503, { error: "尚未配置大模型：请在电脑端「设置 → AI 能力」填写接口地址与 Key" });
+      const raw = await readBody(req, 1);
+      const input = JSON.parse(raw.toString("utf8"));
+      const ip = String(req.socket.remoteAddress || "?");
+      const denied = ai.quotaGuard(cfg, "ask", ip);
+      if (denied) return sendJSON(res, 429, { error: denied });
+      const r = await ai.ask(cfg, input);
+      ai.quotaCommit("ask", ip);
+      return sendJSON(res, 200, Object.assign({ ok: true }, r));
+    } catch (e) {
+      return sendJSON(res, e.status || 500, { error: e.message || "问答失败" });
+    }
   }
   if (req.method === "POST" && req.url === "/api/watch") {
     try {
@@ -603,10 +963,9 @@ const server = http.createServer(async (req, res) => {
       if (!baseURL) {
         return sendJSON(res, 400, { error: "缺少 baseURL，请先在页面右上角「设置」中配置接口地址" });
       }
-      /* baseURL 由前端传入，服务端会照直发起请求 —— 这里限定协议，挡掉 file:// 等非 http 方案 */
-      if (!/^https?:\/\/[^\s]+$/i.test(baseURL)) {
-        return sendJSON(res, 400, { error: "接口地址必须是 http:// 或 https:// 开头的合法地址" });
-      }
+      /* baseURL 由前端传入，服务端会照直发起请求 —— 光挡协议挡不住打内网，见 guardProxyURL */
+      const guard = await guardProxyURL(baseURL);
+      if (!guard.ok) return sendJSON(res, 400, { error: guard.reason });
       if (!dataBase64) {
         return sendJSON(res, 400, { error: "缺少音频数据" });
       }
@@ -626,8 +985,12 @@ const server = http.createServer(async (req, res) => {
         method: "POST",
         headers,
         body: fd,
+        redirect: "manual",
         signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
       });
+      if (redirectBlocked(r.status)) {
+        return sendJSON(res, 400, { error: "接口返回重定向，已按安全策略拒绝（否则可以借 302 跳进内网）" });
+      }
 
       const text = await r.text();
       let json;
@@ -682,7 +1045,8 @@ const server = http.createServer(async (req, res) => {
       const cfg = config || {};
       const baseURL = (cfg.baseURL || "").replace(/\/+$/, "");
       if (!baseURL) return sendJSON(res, 400, { error: "缺少 baseURL" });
-      if (!/^https?:\/\/[^\s]+$/i.test(baseURL)) return sendJSON(res, 400, { error: "接口地址必须是 http(s)" });
+      const guard = await guardProxyURL(baseURL);
+      if (!guard.ok) return sendJSON(res, 400, { error: guard.reason });
       const file = resolveMedia(media);
       if (!file || !fs.existsSync(file)) return sendJSON(res, 404, { error: "媒体不存在或已过期，请重新导入" });
       if (!toolsReady()) return sendJSON(res, 500, { error: "未找到 tools/ 下的 ffmpeg 与 ffprobe，无法在服务端处理" });
@@ -716,7 +1080,8 @@ const server = http.createServer(async (req, res) => {
       status: job.status,
       stage: pos ? `排队中（前面还有 ${pos} 个任务）` : job.stage,
       queued: pos > 0,
-      percent: job.percent,
+      phase: pos ? "queued" : job.phase,
+      percent: pos ? PCT.queued : jobPercent(job),
       done: job.done, total: job.total, result: job.result, error: job.error,
     });
   }
@@ -740,13 +1105,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  ensureDLDir(PHONE_DIR);
+  purgeStaleJobDirs();
   console.log("");
   console.log("  AI带你看视频（真转写版）已启动");
   console.log("  ➜  http://" + HOST + ":" + PORT + "（仅本机可访问）");
   console.log("  工具目录：" + getToolsDir());
-  console.log("  下载目录：" + DL_DIR);
+  console.log("  下载目录：" + DL_DIR + "（手机发起的下载在 " + PHONE_DIR + "）");
   console.log("");
 });
 
 /* 供 Electron 主进程复用（同进程 require）：统一可写下载目录 + 媒体登记表 */
-module.exports = { registerMedia, DL_DIR, ensureDLDir };
+module.exports = { registerMedia, DL_DIR, PHONE_DIR, ensureDLDir };

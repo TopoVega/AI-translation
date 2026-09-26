@@ -3,6 +3,7 @@ const { spawn, execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const crypto = require('crypto');
 
 const PORT_PROXY = 3210;
 const PORT_MOSS = 8000;
@@ -29,14 +30,19 @@ app.commandLine.appendSwitch('disable-gpu-compositing');
 
 /* 项目根目录：
    · 开发时是 electron 的上级；
-   · 打包后 extrasResources 把 tools/ model/ .venv 放在 process.resourcesPath 下，
-     因此直接以它为根（此前从 exe 位置向上找 .venv，导致产物只能在源码目录旁边跑）。 */
+   · 打包后优先用 resourcesPath（dist:full 会把 .venv 一并放入），
+     否则从 resourcesPath 一路向上找 .venv（便携版放在源码树内的场景）。 */
 function getRoot() {
   if (!app.isPackaged) return path.join(__dirname, '..');
+  /* 一路向上找到 .venv 为止：便携版放在源码树内（dist/win-unpacked）时，
+     resources 距项目根不止 3 层，此前固定 3 层会漏掉项目根的 .venv，
+     回退到系统 python（可能无 torch）导致模型服务静默崩溃 */
   let dir = process.resourcesPath;
-  for (let i = 0; i < 3; i++) {
+  for (;;) {
     try { if (fs.existsSync(path.join(dir, '.venv', 'Scripts', 'python.exe'))) return dir; } catch (e) {}
-    dir = path.dirname(dir);
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
   return process.resourcesPath;
 }
@@ -73,6 +79,7 @@ function startMoss() {
   const script = path.join(root, 'model', 'moss_api_server.py');
   if (!fs.existsSync(script)) {
     console.error('[x] 未找到模型服务脚本：' + script + '（打包时 model/ 未正确附带？）');
+    mossFailed('未找到模型服务脚本：' + script);
     return;
   }
   const env = Object.assign({}, process.env);
@@ -81,16 +88,51 @@ function startMoss() {
   if (fs.existsSync(srcDir)) {
     env.PYTHONPATH = [srcDir, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   }
-  mossProc = spawn(python, [script, '--port', String(PORT_MOSS)], {
+  const child = spawn(python, [script, '--port', String(PORT_MOSS)], {
     cwd: root,
     windowsHide: true,
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
     env
   });
-  mossProc.on('exit', () => { mossProc = null; });
-  mossProc.on('error', (e) => {
-    console.error('[x] 模型服务启动失败：' + e.message + '。可设置 AI_TINGJI_PYTHON 指定可用的 Python 解释器。');
+  mossProc = child;
+  child.stdout.on('data', () => {}); /* 排空管道，防止缓冲写满阻塞 Python */
+  child.stderr.on('data', d => {
+    try { fs.appendFileSync(path.join(root, 'model', 'moss-stderr.log'), d); } catch (e) {}
   });
+  /* 只在自己仍是当前那台进程时才交还 mossProc，避免重试时新进程被误置空 */
+  child.on('exit', (code) => {
+    if (mossProc === child) mossProc = null;
+    if (child._expectedExit || appQuitting || mossReady) return;
+    mossFailed('模型服务进程已退出（退出码 ' + code + '）。');
+  });
+  child.on('error', (e) => {
+    console.error('[x] 模型服务启动失败：' + e.message + '。可设置 AI_TINGJI_PYTHON 指定可用的 Python 解释器。');
+    mossFailed('模型服务启动失败：' + e.message);
+  });
+}
+
+/* 手机连接模式（局域网 / Tailscale 远程）——内置常开，无需任何开关：
+   · 启动时自动绑定 0.0.0.0 并启用令牌鉴权（本机访问免令牌，见 server.js）
+   · 令牌首次自动生成后持久保存在根目录 .lan-token.txt（已 gitignore），
+     重启不变，手机端填一次永久有效
+   · 服务器地址与令牌显示在应用设置页「手机连接」卡片，随时可查
+   · 显式设置的环境变量 HOST / AI_TINGJI_TOKEN 优先级更高 */
+function applyLanMode() {
+  try {
+    const tokenFile = path.join(getRoot(), '.lan-token.txt');
+    let token = '';
+    if (fs.existsSync(tokenFile)) {
+      token = fs.readFileSync(tokenFile, 'utf8').replace(/\uFEFF|\u200b|\0/g, '').trim();
+    }
+    if (!token) {
+      token = crypto.randomBytes(6).toString('hex');
+      fs.writeFileSync(tokenFile, token, 'utf8');
+    }
+    if (!process.env.AI_TINGJI_TOKEN) process.env.AI_TINGJI_TOKEN = token;
+    if (!process.env.HOST) process.env.HOST = '0.0.0.0';
+    console.log('[LAN] 手机连接已开启：0.0.0.0:3210，令牌 ' + token);
+    return true;
+  } catch (e) { console.error('[LAN] 手机连接初始化失败', e); return false; }
 }
 
 /* 启动网页代理（直接在 Electron 主进程内运行 server.js，监听 3210）
@@ -120,25 +162,41 @@ const DY_EXTRACT_JS = `(function(){
   }catch(e){ return {ok:false, why:String(e)}; }
 })()`;
 function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+/* 抖音 CDN 掐线时 end/finish 事件照样会来，所以必须自己核对字节数：
+   此前只等 end 就 resolve，会静默存下一个缺尾的文件，手机缓存到的也就是残片。
+   超时按「多久没收到数据」算，不按总时长算——慢 CDN 上下一个大文件本来就要几分钟。 */
+const DL_IDLE_MS = 90000, DL_TOTAL_MS = 30 * 60000;
 function downloadWithNet(part, url, dest, onBytes){
   return new Promise((resolve, reject) => {
     const req = net.request({ url, session: part, method: 'GET', redirect: 'follow' });
     req.setHeader('Referer', 'https://www.douyin.com/');
     req.setHeader('User-Agent', DY_UA);
     const ws = fs.createWriteStream(dest);
-    let settled = false, received = 0, total = 0;
-    const fail = (e) => { if (settled) return; settled = true; try { ws.end(); } catch (_) {} reject(e); };
+    let settled = false, received = 0, total = 0, idleTimer = null, hardTimer = null;
+    const stopTimers = () => { clearTimeout(idleTimer); clearTimeout(hardTimer); };
+    const fail = (e) => { if (settled) return; settled = true; stopTimers(); try { ws.destroy(); } catch (_) {} reject(e); };
+    const finish = () => {
+      if (settled) return;
+      if (total > 0 && received < total) {
+        return fail(new Error(`视频流下载不完整（${received}/${total} 字节），请重试`));
+      }
+      settled = true; stopTimers(); resolve();
+    };
+    const bumpIdle = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => fail(new Error('下载超时：90 秒没有收到数据')), DL_IDLE_MS); };
     req.on('response', (r) => {
       if (r.statusCode >= 400) return fail(new Error('下载被拒绝 HTTP ' + r.statusCode));
       total = parseInt(r.headers['content-length'] || '0', 10) || 0;
-      r.on('data', (c) => { received += c.length; ws.write(c); if (onBytes) { try { onBytes(received, total); } catch (_) {} } });
-      r.on('end', () => { if (settled) return; settled = true; ws.end(() => resolve()); });
+      r.on('data', (c) => { received += c.length; bumpIdle(); if (onBytes) { try { onBytes(received, total); } catch (_) {} } });
+      r.on('aborted', () => fail(new Error(`视频流被中断（已收 ${received}${total ? ' / ' + total : ''} 字节），请重试`)));
       r.on('error', fail);
-      r.resume();
+      ws.on('error', (e) => fail(new Error('写入失败：' + e.message)));
+      ws.on('finish', finish);
+      hardTimer = setTimeout(() => fail(new Error('下载超时（超过 30 分钟）')), DL_TOTAL_MS);
+      bumpIdle();
+      r.pipe(ws);   /* pipe 负责背压，不再手工 write 忽略 drain */
     });
     req.on('error', fail);
     req.end();
-    setTimeout(() => fail(new Error('下载超时')), 180000);
   });
 }
 async function douyinFetch(url, onProgress){
@@ -189,30 +247,90 @@ async function douyinFetch(url, onProgress){
   }
 }
 
-/* 轮询模型加载进度，通过 IPC 发给加载页，就绪后切换到主界面 */
+/* 轮询模型加载进度，通过 IPC 发给加载页。
+   门禁用 ready 而不是 percent>=100：模型加载失败时服务端不再谎报 100，
+   失败要留在加载页上显示原因，让用户能重试，而不是静默跳进一个转写必挂的主界面。 */
+let progressPolling = false;
+let pollSeq = 0;            /* 每次开新轮询递增，用于作废上一轮的待执行回调 */
+let mossReady = false;
+let appQuitting = false;
+
+function sendProgress(data) {
+  if (!win || win.isDestroyed()) return;
+  try { win.webContents.send('progress', data); } catch (e) {}
+}
+
 function pollProgress() {
+  if (progressPolling) return;
+  progressPolling = true;
+  const seq = ++pollSeq;
+  const startedAt = Date.now();
   const check = () => {
-    if (!win || win.isDestroyed()) return;
+    if (seq !== pollSeq) return;                 /* 已被更新的一轮取代 */
+    if (!win || win.isDestroyed()) { progressPolling = false; return; }
+    const waited = (Date.now() - startedAt) / 1000;
+    let settled = false;                         /* 一次请求只允许有一个结局，否则会派出两个轮询循环 */
     const req = http.get(`http://127.0.0.1:${PORT_MOSS}/progress`, res => {
       let body = '';
       res.on('data', c => body += c);
       res.on('end', () => {
-        try {
-          const data = JSON.parse(body);
-          if (win && !win.isDestroyed()) win.webContents.send('progress', data);
-          if (data.percent >= 100) {
-            setTimeout(() => {
-              if (win && !win.isDestroyed()) win.loadURL(`http://localhost:${PORT_PROXY}`);
-            }, 600);
-            return;
-          }
-        } catch (e) {}
-        setTimeout(check, 500);
+        if (settled) return;
+        settled = true;
+        let data = null;
+        try { data = JSON.parse(body); } catch (e) {}
+        if (!data || typeof data.percent !== 'number') { setTimeout(check, 1000); return; }
+        sendProgress(data);
+        if (data.ready) {
+          mossReady = true;
+          setTimeout(() => {
+            if (seq !== pollSeq) return;
+            progressPolling = false;
+            if (win && !win.isDestroyed()) win.loadURL(`http://localhost:${PORT_PROXY}`);
+          }, 600);
+          return;
+        }
+        /* 失败态已原样转发给加载页；降频继续探，模型服务可能在下一次请求时被重新拉起 */
+        setTimeout(check, data.failed ? 3000 : 500);
       });
     });
-    req.on('error', () => setTimeout(check, 800));
+    /* 服务端口还没监听上：推进一条可见的启动进度，别让加载页冻在 0% */
+    req.on('error', () => {
+      if (settled) return;
+      settled = true;
+      if (waited > 90) {
+        mossFailed('模型服务在 90 秒内没有响应。常见原因：Python 环境缺失（.venv 未重建）、'
+          + '模型权重 model/moss-model 不完整。');
+        progressPolling = false;      /* 停止轮询，等用户点重试 */
+        return;
+      }
+      sendProgress({ percent: Math.min(6, Math.round(1 + waited * 0.7)),
+        msg: '正在启动本地模型服务…', ready: false, failed: false });
+      setTimeout(check, 800);
+    });
+    req.setTimeout(5000);
+    req.on('timeout', () => { if (!settled) req.destroy(); });
   };
   check();
+}
+
+function mossFailed(error) {
+  if (appQuitting || mossReady) return;
+  sendProgress({ percent: 0, msg: '模型加载失败', ready: false, failed: true,
+    error: error || '模型加载失败，可点击重试再次尝试。' });
+}
+
+/* 加载页的「重试」：模型从未就绪过，所以重启服务进程是安全的 */
+function retryLaunch() {
+  if (mossProc) {
+    mossProc._expectedExit = true;
+    try { mossProc.kill(); } catch (e) {}
+    mossProc = null;
+  }
+  pollSeq++;                    /* 作废上一轮轮询 */
+  progressPolling = false;
+  sendProgress({ percent: 1, msg: '正在重新启动模型服务…', ready: false, failed: false });
+  startMoss();
+  pollProgress();
 }
 
 function createWindow() {
@@ -573,10 +691,12 @@ async function importCurrentPageMedia(){
   }
 }
 /* ---- 全自动：打开链接→缓冲两秒拿到"整轨URL"→整轨下载+合并（完整音视频） ---- */
-async function douyinAutoFetch(url, onProg){
+async function douyinAutoFetch(url, onProg, destDir){
   const prog = (p, n) => { try { if (onProg) onProg(p, n); } catch (_) {} };
   if (!serverRef || !serverRef.registerMedia) throw new Error('服务未就绪');
-  serverRef.ensureDLDir();
+  /* destDir 由服务端按来源决定：手机请求落 phone/，电脑自己导入落根目录 */
+  const outDir = destDir || serverRef.DL_DIR;
+  serverRef.ensureDLDir(outDir);
   attachSniffer();
   const part = session.fromPartition(BROWSER_PARTITION);
   const w = new BrowserWindow({
@@ -592,20 +712,54 @@ async function douyinAutoFetch(url, onProg){
     await w.webContents.executeJavaScript(`(function(){var v=document.querySelector('video');if(v){v.muted=true;try{v.play();}catch(e){}}return true;})()`, true).catch(() => {});
     const wcId = w.webContents.id;
     let vUrl = null, aUrl = null;
-    for (let i = 0; i < 40; i++) {
+    const sniffFrom = () => {
       const list = SNIFFED.filter(s => s.wcId === wcId);
       if (!vUrl) { const m = list.find(s => /media-video/i.test(s.url)); if (m) vUrl = m.url; }
       if (!aUrl) { const m = list.find(s => /media-audio/i.test(s.url)); if (m) aUrl = m.url; }
+    };
+    for (let i = 0; i < 40; i++) {
+      sniffFrom();
       if (vUrl && aUrl && vUrl !== aUrl) break;
       prog(10 + Math.round(i / 40 * 15), '正在获取视频流地址…');
       await sleep(500);
+    }
+    /* 嗅探拿不到（抖音弹了登录/风控墙）：先试页面数据解析，不依赖播放 */
+    if (!vUrl) {
+      let info = null;
+      for (let i = 0; i < 8; i++) {
+        info = await w.webContents.executeJavaScript(DY_EXTRACT_JS, true).catch(() => null);
+        if (info && info.ok && info.play) break;
+        await sleep(500);
+      }
+      if (info && info.ok && info.play) {
+        const dest0 = path.join(outDir, 'dy_' + Date.now().toString(36) + '.mp4');
+        prog(30, '解析成功，开始下载视频…');
+        await downloadWithNet(part, info.play, dest0, (recv, tot) => {
+          if (tot > 0) prog(30 + Math.round(recv / tot * 65), '下载视频 ' + Math.round(recv / 1048576) + ' / ' + Math.round(tot / 1048576) + ' MB');
+        });
+        if (!fs.existsSync(dest0) || fs.statSync(dest0).size < 1024) throw new Error('下载文件为空或过小');
+        prog(99, '下载完成，准备导入…');
+        const title0 = await w.webContents.executeJavaScript(`document.title||''`, true).catch(() => '');
+        clog('AUTO via page-data OK');
+        return { file: '/media/' + serverRef.registerMedia(dest0), title: (title0 || '抖音视频').replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim(), duration: Math.round((info.duration || 0) / 1000) };
+      }
+      /* 页面数据也没有：弹窗让用户完成登录/验证，期间持续嗅探，最多等 3 分钟 */
+      w.show(); w.focus();
+      prog(26, '需要登录/验证抖音：请在弹出的窗口里完成，完成后会自动继续…');
+      const end = Date.now() + 180000;
+      while (Date.now() < end && !vUrl) {
+        if (w.isDestroyed()) break;
+        await sleep(1000);
+        sniffFrom();
+        w.webContents.executeJavaScript(`(function(){var v=document.querySelector('video');if(v){v.muted=true;try{v.play();}catch(e){}}return true;})()`, true).catch(() => {});
+      }
     }
     if (aUrl && aUrl === vUrl) aUrl = null;   // 防把同一轨当两轨
     clog('AUTO vUrl=' + (vUrl || 'NONE') + ' aUrl=' + (aUrl || 'NONE'));
     if (!vUrl) throw new Error('没拿到视频流地址（页面可能需要登录/验证）');
     const cookie = await cookiesHeader(part, vUrl);
     const H = 'Referer: https://www.douyin.com/\r\nUser-Agent: ' + DY_UA + '\r\n' + (cookie ? 'Cookie: ' + cookie + '\r\n' : '');
-    const dest = path.join(serverRef.DL_DIR, 'dy_' + Date.now().toString(36) + '.mp4');
+    const dest = path.join(outDir, 'dy_' + Date.now().toString(36) + '.mp4');
     prog(30, '正在下载完整视频+音频…');
     if (aUrl) {
       await runFfmpeg(['-y', '-headers', H, '-i', vUrl, '-headers', H, '-i', aUrl, '-c', 'copy', '-shortest', dest]);
@@ -708,12 +862,14 @@ app.whenReady().then(() => {
   if (!gotTheLock) return;   /* 未拿到单实例锁的进程直接退出，不启动服务 */
   killPort(PORT_PROXY);
   killPort(PORT_MOSS);
+  applyLanMode();     /* 手机连接模式：读 .lan-token.txt 决定是否开放局域网 */
   startProxy();      /* 网页代理快，先启动 */
   global.__douyinFetcher = douyinAutoFetch;   /* 抖音：全自动 整轨下载+合并 */
   registerBrowserIpc();                    /* 内置浏览器：open-browser IPC */
   createWindow();    /* 立即弹窗（加载页），不等待模型 */
+  ipcMain.on('retry-launch', () => retryLaunch());
   startMoss();       /* 模型后台加载 */
-  pollProgress();    /* 轮询加载进度，就绪后自动切换主界面 */
+  pollProgress();    /* 轮询加载进度，模型就绪后自动切换主界面 */
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
@@ -725,5 +881,6 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  appQuitting = true;
   if (mossProc) { try { mossProc.kill(); } catch (e) {} }
 });

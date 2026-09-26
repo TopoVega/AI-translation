@@ -8,7 +8,7 @@
  *   2. 同源守卫（跨站 Origin 应 403）
  *   3. 令牌鉴权（AI_TINGJI_TOKEN 开启后无令牌 401）
  *   4. /api/watch 目录白名单（家目录之外应拒绝）
- *   5. /api/transcribe 的 baseURL 协议校验
+ *   5. /api/transcribe 的 baseURL 校验（协议 + SSRF：内网/元数据/CGNAT 拒绝、302 不跟随、白名单逃生阀）
  *   6. 上传 + 转写任务全链路（含串行排队）
  */
 const { spawn } = require('child_process');
@@ -66,8 +66,20 @@ function startUpstream() {
 }
 
 function startServer(env) {
+  /* 关键隔离：LLM 配置指向一个不存在的路径，否则测试会读到开发者本机
+     .llm-config.json 里的真 Key，拿真实账号发请求、花真钱。
+     状态文件每次独占，配额与缓存才不会跨运行互相污染。 */
+  const home = path.join(os.tmpdir(), 'ai-tingji-smoke');
+  try { fs.mkdirSync(home, { recursive: true }); } catch (e) {}
+  const uniq = `${PORT}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const base = {
+    PORT: String(PORT),
+    /* 每次独占一份配置与状态：既不读开发者本机真 Key，也不会被上一次运行写脏 */
+    AI_TINGJI_LLM_CONFIG: path.join(home, `absent-${uniq}.json`),
+    AI_TINGJI_AI_STATE: path.join(home, `state-${uniq}.json`),
+  };
   const p = spawn(process.execPath, [path.join(root, 'web', 'server.js')], {
-    cwd: root, env: Object.assign({}, process.env, { PORT: String(PORT) }, env), stdio: 'ignore',
+    cwd: root, env: Object.assign({}, process.env, base, env), stdio: 'ignore',
   });
   return p;
 }
@@ -172,19 +184,280 @@ function notBoundOnLan(ip) {
   r = await fetch(`${BASE}/api/jobs/status?job=tr_notexist`);
   check('未知任务 → 404', r.status === 404, `实际 ${r.status}`);
 
+  /* 5.5 模型状态灯：模型服务在不在这台机器上、就绪没有，前端必须能判断 */
+  console.log('[5.5] 模型状态端点');
+  r = await fetch(`${BASE}/api/model/status`);
+  const ms = await r.json().catch(() => ({}));
+  check('GET /api/model/status → 200', r.status === 200, `实际 ${r.status}`);
+  check('返回布尔 reachable / ready', typeof ms.reachable === 'boolean' && typeof ms.ready === 'boolean', JSON.stringify(ms).slice(0, 90));
+  /* 把探针指到一个必定无人监听的端口，验证「模型没起来」是一种正常状态而非 500 */
+  srv.kill(); await sleep(500);
+  srv = startServer({ AI_TINGJI_MOSS_URL: 'http://127.0.0.1:9' });
+  await waitUp();
+  const down = await (await fetch(`${BASE}/api/model/status`)).json();
+  check('模型未启动 → reachable=false 且不是 500', down.reachable === false && down.ready === false, JSON.stringify(down).slice(0, 90));
+  srv.kill(); await sleep(500);
+  srv = startServer({});
+  await waitUp();
+
+  /* 5.6 SSRF 防护：baseURL 由客户端传入，服务端不得被指挥去摸内网 */
+  console.log('[5.6] 转发地址 SSRF 防护');
+  const postTranscribe = async (baseURL) => {
+    const r = await fetch(`${BASE}/api/transcribe`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: 'a.wav', dataBase64: 'AAAA', config: { baseURL } }),
+    });
+    return { code: r.status, body: await r.json().catch(() => ({})) };
+  };
+  for (const [label, url] of [
+    ['路由器后台', 'http://192.168.1.1/v1'],
+    ['云主机元数据', 'http://169.254.169.254/latest/meta-data/'],
+    ['内网 10 段', 'http://10.0.0.5/v1'],
+    ['CGNAT/Tailscale 段', 'http://100.64.0.1/v1'],
+    ['IPv6 唯一本地地址', 'http://[fd00::1]/v1'],
+  ]) {
+    const r = await postTranscribe(url);
+    check(`${label} → 400 拒绝`, r.code === 400 && /内网|必须|解析/.test(r.body.error || ''), `${r.code} ${JSON.stringify(r.body).slice(0, 70)}`);
+  }
+  const loop = await postTranscribe(`http://127.0.0.1:${UPSTREAM}/v1`);
+  check('回环地址仍放行（本机模型服务靠它）', loop.code === 200, `${loop.code} ${JSON.stringify(loop.body).slice(0, 60)}`);
+
+  /* 302 是最容易漏的绕法：白名单挡住直连，挡不住「先跳一下再进内网」 */
+  const redir = await new Promise((resolve) => {
+    const s = require('http').createServer((req, res) => {
+      req.resume();
+      req.on('end', () => { res.writeHead(302, { Location: 'http://127.0.0.1:9/v1' }); res.end(); });
+    });
+    s.listen(3977, '127.0.0.1', () => resolve(s));
+  });
+  const r302 = await postTranscribe('http://127.0.0.1:3977/v1');
+  check('接口返回 302 时不跟随、直接拒绝', r302.code === 400 && /重定向/.test(r302.body.error || ''), `${r302.code} ${JSON.stringify(r302.body).slice(0, 70)}`);
+  redir.close();
+
+  /* 白名单逃生阀：显式登记的地址不再被挡 */
+  srv.kill(); await sleep(500);
+  srv = startServer({ AI_TINGJI_PROXY_ALLOW: 'internal.test' });
+  await waitUp();
+  const hatch = await postTranscribe('http://internal.test:9/v1');
+  check('AI_TINGJI_PROXY_ALLOW 登记的地址不再被挡', hatch.code !== 400, `${hatch.code} ${JSON.stringify(hatch.body).slice(0, 70)}`);
+  srv.kill(); await sleep(500);
+  srv = startServer({});
+  await waitUp();
+
   /* 6. 令牌模式 */
   console.log('[6] 令牌鉴权');
   srv.kill(); await sleep(600);
   srv = startServer({ AI_TINGJI_TOKEN: 'tok-123' });
   if (!(await waitUp(8000, { 'x-ai-tingji-token': 'tok-123' }))) { console.error('令牌模式代理未能启动'); upstream.close(); srv.kill(); process.exit(1); }
   r = await fetch(`${BASE}/api/watch/config`);
-  check('无令牌 → 401', r.status === 401, `实际 ${r.status}`);
+  check('本机无令牌 → 200（本机免令牌）', r.status === 200, `实际 ${r.status}`);
   r = await fetch(`${BASE}/api/watch/config`, { headers: { 'x-ai-tingji-token': 'tok-123' } });
   check('带令牌头 → 200', r.status === 200, `实际 ${r.status}`);
   r = await fetch(`${BASE}/api/watch/config?token=tok-123`);
   check('查询串令牌 → 200', r.status === 200, `实际 ${r.status}`);
+  r = await fetch(`${BASE}/api/lan/info`);
+  const li = await r.json();
+  check('lan/info 返回本机令牌', r.status === 200 && li.token === 'tok-123', `实际 ${JSON.stringify(li).slice(0, 80)}`);
 
   upstream.close(); srv.kill();
+
+  /* ================= AI 内核 ================= */
+  const aiMod = require(path.join(root, 'web', 'ai.js'));
+  console.log('\n[7] AI 内核纯函数（解析实测踩过的坑）');
+  const fenced = aiMod.extractJSON('```json\n{"title":"甲","points":["a","b"]}\n```');
+  check('剥掉 markdown 围栏后能解析（模型不听"不要代码块"）', !!fenced && fenced.title === '甲', JSON.stringify(fenced));
+  check('裸 JSON 也能解析', aiMod.extractJSON('{"a":1}').a === 1);
+  check('前后有废话时取首个 {...}', aiMod.extractJSON('好的，结果如下：{"a":2} 以上。').a === 2);
+  check('彻底不是 JSON 时返回 null', aiMod.extractJSON('我不会') === null);
+  check('toSeconds 吃 "00:12" / "1:02:03" / 12 / "12"',
+    aiMod.toSeconds('00:12') === 12 && aiMod.toSeconds('1:02:03') === 3723 && aiMod.toSeconds(12) === 12 && aiMod.toSeconds('12') === 12);
+  const norm = aiMod.normalizeMinutes({
+    title: '标题', summary: '摘要', points: ['要点1', null, ''],
+    sections: [{ at: '00:12', heading: '甲', text: '内容甲' }, { at: '99:99', heading: '编的', text: '越界段落' }, { at: 30, text: '内容乙' }],
+    keywords: ['k1'], extraGarbage: '模型多吐的东西不该被带出去',
+  }, 120);
+  check('at 字符串时间戳归一化为秒', norm.sections[0].at === 12, JSON.stringify(norm.sections[0]));
+  check('超出视频时长的段落被丢弃（不画到不存在的位置）',
+    norm.sections.length === 2 && !JSON.stringify(norm.sections).includes('越界'), JSON.stringify(norm.sections.map(s => s.at)));
+  check('sections 按时间升序', norm.sections.every((s, i) => i === 0 || s.at >= norm.sections[i - 1].at));
+  check('未知字段被白名单挡掉', !('extraGarbage' in norm));
+  check('全空结果判为失败而非空纪要', aiMod.normalizeMinutes({ title: '', summary: '', points: [], sections: [], keywords: [] }, 0) === null);
+  check('全局问题判定', aiMod.isGlobalQuestion('整体讲了什么') && !aiMod.isGlobalQuestion('小惠姐姐是谁'));
+  const segs = [{ start: 0, text: '开场白' }, { start: 10, text: '讲交越失真怎么产生' }, { start: 20, text: '解决办法是加偏置' }, { start: 30, text: '闲聊' }];
+  const hits = aiMod.recall(segs, '交越失真', 3);
+  check('召回命中相关段并前后扩一段', hits.some(h => h.start === 10) && hits.some(h => h.start === 20), JSON.stringify(hits.map(h => h.start)));
+  const manyLines = aiMod.chunkTranscript(Array.from({ length: 40 }, (_, i) => `第${i}行内容内容`).join('\n'), 200);
+  check('分块数>1 且每块严格不超上限', manyLines.length > 1 && manyLines.every(c => c.length <= 200),
+    `${manyLines.length} 块 / 最长 ${Math.max(...manyLines.map(c => c.length))}`);
+  const oneLine = aiMod.chunkTranscript('这是一句没有换行的转写内容，一直写下去。'.repeat(40), 200);
+  check('整段无换行时也能拆开且不超上限', oneLine.length > 1 && oneLine.every(c => c.length <= 200),
+    `${oneLine.length} 块 / 最长 ${Math.max(...oneLine.map(c => c.length))}`);
+  const noLoss = aiMod.chunkTranscript(Array.from({ length: 30 }, (_, i) => `第${i}句。`).join('\n'), 120);
+  check('分块不丢内容（块数×容量足够覆盖原文）',
+    noLoss.reduce((a, c) => a + c.length, 0) >= Array.from({ length: 30 }, (_, i) => `第${i}句。`).join('\n').length,
+    `${noLoss.length} 块`);
+  const rep = aiMod.repairCites('原因是门槛电压 [20:00]，偏置见 [00:30]。', [0, 6, 14, 20, 30, 40], 48);
+  check('模型把 20 秒写成 [20:00] 时吸附到真实段起点', rep.text.includes('[00:20]') && rep.cites.some(c => c.at === 20), rep.text);
+  check('校正后的引用都落在视频时长内', rep.cites.every(c => c.at >= 0 && c.at <= 48), JSON.stringify(rep.cites));
+  const rep2 = aiMod.repairCites('没有段落信息时 [99:99] 保持原样', [], 0);
+  check('无段落可比对时不硬造时间点', rep2.text.includes('[99:99]'));
+
+  console.log('\n[8] AI 端点（假上游可切换返回形态）');
+  let aiMode = 'fenced', aiCalls = 0, lastPrompt = '';
+  const LLM = 3988;
+  const llmSrv = require('http').createServer((req, res) => {
+    if (req.url.startsWith('/mode')) {
+      aiMode = new URL(req.url, 'http://x').searchParams.get('m') || 'fenced';
+      res.writeHead(200); return res.end('ok');
+    }
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      aiCalls++;
+      lastPrompt = String(chunks.join(''));
+      const reply = (message, usage) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message }], usage: usage || { prompt_tokens: 100, completion_tokens: 50 } }));
+      };
+      const minutes = {
+        title: '乙类功放课', summary: '讲了交越失真与偏置。', points: ['静态电流近零', '过零两边截止', '加偏置解决'],
+        sections: [{ at: '00:12', heading: '特点', text: '静态工作点在截止点附近' }, { at: '00:38', heading: '成因', text: '门槛电压导致交越失真' }],
+        keywords: ['交越失真', '偏置'],
+      };
+      if (aiMode === 'badjson') return reply({ content: '抱歉，我做不到' });
+      if (aiMode === 'qa') return reply({ content: '因为晶体管有导通门槛电压，信号过零附近两边都截止 [20:00]。' });
+      if (aiMode === 'qamixed') return reply({ content: '门槛电压导致过零失真 [13:37]。字段写反的 [20:00]。越界但可读成秒的 [05:00]。' });
+      if (aiMode === 'empty') return reply({ content: '', reasoning_content: '思考中' }, { prompt_tokens: 10, completion_tokens: 1200, completion_tokens_details: { reasoning_tokens: 1190 } });
+      if (aiMode === 'fenced') return reply({ content: '```json\n' + JSON.stringify(minutes) + '\n```' });
+      return reply({ content: JSON.stringify(minutes) });
+    });
+  });
+  await new Promise(r => llmSrv.listen(LLM, '127.0.0.1', r));
+  const llmCtl = m => fetch(`http://127.0.0.1:${LLM}/mode?m=${m}`).then(x => x.text());
+  const TR = '同学们注意今天我们讲乙类互补推挽功率放大电路。它的核心特点是静态工作点设置在截止点附近。交越失真因为门槛电压。解决办法是加偏置。作业是第三题第七题。';
+
+  console.log('  —— 未配置');
+  srv.kill(); await sleep(500);
+  srv = startServer({});
+  await waitUp();
+  const st0 = await (await fetch(`${BASE}/api/ai/status`)).json();
+  check('未配置时 enabled=false 且响应里没有 key 字段', st0.enabled === false && !('key' in st0), JSON.stringify(st0).slice(0, 70));
+  const noCfg = await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript: TR }) });
+  const noCfgBody = await noCfg.json().catch(() => ({}));
+  check('未配置时纪要请求 → 503 且提示去哪配', noCfg.status === 503 && /设置/.test(noCfgBody.error || ''), `${noCfg.status} ${JSON.stringify(noCfgBody).slice(0, 60)}`);
+
+  console.log('  —— 配好假上游');
+  srv.kill(); await sleep(500);
+  srv = startServer({
+    AI_TINGJI_LLM_BASE: `http://127.0.0.1:${LLM}`, AI_TINGJI_LLM_KEY: 'test-key', AI_TINGJI_LLM_MODEL: 'glm-test',
+    AI_TINGJI_LLM_DAY_MINUTES: '20', AI_TINGJI_LLM_DAY_ASK: '20',
+  });
+  await waitUp();
+  const mkBody = extra => JSON.stringify(Object.assign({ transcript: TR, durationSec: 120, segments: segs }, extra));
+  const m1 = await (await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody() })).json();
+  check('短文本一次成稿', m1.ok === true && (m1.points || []).length === 3, JSON.stringify(m1).slice(0, 80));
+  check('围栏 JSON 解析 + 时间戳归一化贯通到端点', !!m1.sections && m1.sections[0].at === 12, JSON.stringify(m1.sections && m1.sections[0]));
+  const before = aiCalls;
+  const m2 = await (await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody() })).json();
+  check('第二次命中缓存，不再打上游', m2.cached === true && aiCalls === before, `cached=${m2.cached} 新增调用 ${aiCalls - before}`);
+  const m3 = await (await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody({ force: true }) })).json();
+  check('force=true 会重算', m3.cached === false && aiCalls === before + 1, `新增调用 ${aiCalls - before}`);
+
+  await llmCtl('badjson');
+  const bad = await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody({ transcript: TR + TR + TR, force: true }) });
+  const badj = await bad.json();
+  check('模型返回非 JSON → 502 且提示可诊断', bad.status === 502 && /JSON/.test(badj.error || ''), `${bad.status} ${JSON.stringify(badj).slice(0, 70)}`);
+  await llmCtl('empty');
+  const emp = await (await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody({ force: true }) })).json();
+  check('推理模型空正文 → 报出 reasoning token 而非"返回空"', /reasoning/i.test(emp.error || ''), JSON.stringify(emp).slice(0, 100));
+  await llmCtl('ok');
+
+  console.log('\n[8.5] 问答双路');
+  await llmCtl('qa');
+  const q1 = await (await fetch(`${BASE}/api/ai/ask`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: '整体讲了什么', transcript: TR, segments: segs }) })).json();
+  check('全局问题走「整片纪要」上下文', q1.ok === true && q1.global === true && /整片纪要/.test(lastPrompt), JSON.stringify(q1).slice(0, 60));
+  const q2 = await (await fetch(`${BASE}/api/ai/ask`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: '交越失真怎么解决', transcript: TR, segments: segs, durationSec: 120 }) })).json();
+  check('局部问题走「相关原文片段」召回', q2.global === false && /相关原文片段/.test(lastPrompt) && /门槛电压|偏置/.test(lastPrompt), JSON.stringify(q2).slice(0, 60));
+  check('端点回来的引用已被校正到真实段起点', /\[00:20\]/.test(q2.answer) && q2.cites[0].at === 20, q2.answer);
+  await llmCtl('qamixed');
+  const q3 = await (await fetch(`${BASE}/api/ai/ask`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: '交越失真怎么解决', transcript: TR, segments: segs, durationSec: 120 }) })).json();
+  check('吸附不上的假时间戳保留文字但不进 cites（前端就不给加链接）',
+    /\[13:37\]/.test(q3.answer) && !q3.cites.some(c => c.at > 125), q3.answer + ' ' + JSON.stringify(q3.cites));
+  check('秒位 00 且字面值超出片长 → 按"秒被敲进分位"换位救援', q3.cites.some(c => c.at === 20), JSON.stringify(q3.cites));
+  check('cites 全部落在真实段起点上', q3.cites.length > 0 && q3.cites.every(c => segs.some(s => s.start === c.at)), JSON.stringify(q3.cites));
+  await llmCtl('ok');
+
+  console.log('\n[8.6] 长文本走异步 job（map-reduce 路径）');
+  srv.kill(); await sleep(500);
+  srv = startServer({
+    AI_TINGJI_LLM_BASE: `http://127.0.0.1:${LLM}`, AI_TINGJI_LLM_KEY: 'test-key',
+    AI_TINGJI_LLM_MODEL: 'glm-test', AI_TINGJI_LLM_MAX_IN_CHARS: '120',
+  });
+  await waitUp();
+  const LONG = Array.from({ length: 14 }, (_, i) => `第${i}句话说明一个课堂要点，需要展开讲讲。`).join('\n');
+  const start = await (await fetch(`${BASE}/api/ai/minutes`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript: LONG, durationSec: 697 }),
+  })).json();
+  check('超上限时返回 job 而不是同步死等', !!start.job && start.async === true, JSON.stringify(start).slice(0, 70));
+  const curve = [];
+  let mj = null;
+  for (let i = 0; i < 40; i++) {
+    const s = await (await fetch(`${BASE}/api/ai/minutes/status?job=${encodeURIComponent(start.job)}`)).json();
+    curve.push(s.percent);
+    if (s.status === 'done') { mj = s; break; }
+    if (s.status === 'error') { check('异步纪要不应失败', false, s.error); break; }
+    await sleep(300);
+  }
+  check('异步任务完成并给出纪要', !!mj && mj.result && (mj.result.points || []).length === 3, JSON.stringify(mj && mj.percent));
+  const back = curve.filter((p, i) => i > 0 && p < curve[i - 1]).length;
+  check('进度单调不回退', back === 0, curve.join(','));
+  check('进度最终到 100%', curve[curve.length - 1] === 100, String(curve[curve.length - 1]));
+  check('分段数被记录（chunked>1 说明走了 map-reduce）', mj && mj.result.chunked > 1, 'chunked=' + (mj && mj.result.chunked));
+
+  console.log('\n[8.7] 日配额（上限=1）与 SSRF');
+  srv.kill(); await sleep(500);
+  srv = startServer({
+    AI_TINGJI_LLM_BASE: `http://127.0.0.1:${LLM}`, AI_TINGJI_LLM_KEY: 'test-key',
+    AI_TINGJI_LLM_MODEL: 'glm-test', AI_TINGJI_LLM_DAY_MINUTES: '1',
+  });
+  await waitUp();
+  const q1r = await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody({ force: true }) });
+  check('上限=1：第 1 次真实生成放行', q1r.status === 200, String(q1r.status));
+  const q2r = await (await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody() })).json();
+  check('命中缓存不扣配额（第 2 次仍 200，不是 429）', q2r.ok === true && q2r.cached === true, JSON.stringify(q2r).slice(0, 70));
+  const q3r = await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody({ force: true }) });
+  check('第 3 次真实生成被 429 拦住', q3r.status === 429, String(q3r.status));
+
+  srv.kill(); await sleep(500);
+  srv = startServer({ AI_TINGJI_LLM_BASE: 'http://192.168.1.1/v1', AI_TINGJI_LLM_KEY: 'k' });
+  await waitUp();
+  const ssrf = await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: mkBody() });
+  check('大模型地址指向内网 → 400 拒绝（与转写同一道守卫）', ssrf.status === 400, String(ssrf.status));
+
+  console.log('\n[8.8] AI 配置写入与「仅本机」限制');
+  srv.kill(); await sleep(500);
+  srv = startServer({ HOST: '0.0.0.0' });
+  await waitUp();
+  const cfgRes = await fetch(`${BASE}/api/ai/config`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base: `http://127.0.0.1:${LLM}`, key: 'k1', model: 'glm-x' }),
+  });
+  const cfgJson = await cfgRes.json();
+  check('本机可写入 AI 配置且即刻生效', cfgRes.status === 200 && cfgJson.enabled === true, JSON.stringify(cfgJson).slice(0, 80));
+  const stAfter = await (await fetch(`${BASE}/api/ai/status`)).json();
+  check('status 只回 hasKey，绝不回传 Key', !('key' in stAfter) && stAfter.hasKey === true, JSON.stringify(stAfter).slice(0, 80));
+  const tst = await fetch(`${BASE}/api/ai/test`, { method: 'POST' });
+  check('本机测试连接可用', tst.status === 200, String(tst.status));
+  if (ip) {
+    const lanCfg = await fetch(`http://${ip}:${PORT}/api/ai/config`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: 'evil' }),
+    });
+    check('局域网不得改 AI 配置 → 403（免令牌网段也不能换掉你的账号）', lanCfg.status === 403, String(lanCfg.status));
+    const lanTest = await fetch(`http://${ip}:${PORT}/api/ai/test`, { method: 'POST' });
+    check('局域网不得发起连接测试 → 403', lanTest.status === 403, String(lanTest.status));
+  }
+
+  srv.kill(); llmSrv.close();
   console.log(`\n结果：${pass} 通过，${fail} 失败\n`);
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('测试异常：', e); process.exit(1); });
