@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.ClickableText
 import androidx.compose.material.icons.Icons
@@ -60,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -120,6 +122,11 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
             kotlinx.coroutines.delay(500)
         }
     }
+    /* 竖版视频原先按自身比例量到满屏高，把转写整块顶出屏幕且划不上来。
+       frameAspect 是播放框的宽高比：横屏跟随视频，竖屏夹成正方形，保证列表始终有位置。
+       collapsed 是"上滑收起"——收起后播放框不占高度，整屏留给转写。 */
+    var frameAspect by remember(r.id) { mutableStateOf(16f / 9f) }
+    var collapsed by remember(r.id) { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -136,7 +143,35 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
         containerColor = MaterialTheme.colorScheme.background
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            PlayerArea(r, src, player)
+            PlayerArea(r, src, player, collapsed, frameAspect) { vw, vh ->
+                if (vw > 0 && vh > 0) frameAspect = (vw.toFloat() / vh).coerceAtLeast(1f)
+            }
+            if (src != null) {
+                /* 把手放在播放框外面：播放器自己的控制层会吃掉落在画面上的手势 */
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 28.dp)
+                        .pointerInput(r.id) {
+                            var dy = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { dy = 0f },
+                                onVerticalDrag = { _, d -> dy += d },
+                                onDragEnd = {
+                                    if (dy < -56f) collapsed = true else if (dy > 56f) collapsed = false
+                                },
+                                onDragCancel = { }
+                            )
+                        }
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { collapsed = !collapsed }
+                        .padding(vertical = 5.dp),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        if (collapsed) "⌄ 下拉展开视频" else "⌃ 上划收起视频",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.outline
+                    )
+                }
+            }
             var searching by remember(r.id) { mutableStateOf(false) }
             var kw by remember(r.id) { mutableStateOf("") }
             Row(
@@ -165,10 +200,14 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
                     }
                 }
             }
-            when (tab) {
-                0 -> TranscriptPane(r, player, posSec, searching, kw) { kw = it }
-                1 -> MinutesPane(r, player)
-                else -> QAPane(r, player)
+            /* weight(1f) 把剩余高度明确交给内容区：原先各面板自己 fillMaxSize，
+               拿到的是整个 Column 的高度约束，播放区一高就被挤出屏幕 */
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                when (tab) {
+                    0 -> TranscriptPane(r, player, posSec, searching, kw) { kw = it }
+                    1 -> MinutesPane(r, player)
+                    else -> QAPane(r, player)
+                }
             }
         }
     }
@@ -176,38 +215,60 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
 
 /* ---------- 播放区 ---------- */
 @Composable
-private fun PlayerArea(r: Record, src: String?, playerHolder: androidx.compose.runtime.MutableState<ExoPlayer?>) {
+private fun PlayerArea(
+    r: Record,
+    src: String?,
+    playerHolder: MutableState<ExoPlayer?>,
+    collapsed: Boolean,
+    frameAspect: Float,
+    onVideoSize: (Int, Int) -> Unit
+) {
     val context = LocalContext.current
     Box(
         Modifier.fillMaxWidth().background(Color(0xFF0E1726)),
         contentAlignment = Alignment.Center
     ) {
-        if (src != null) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = true
-                        resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    }
-                },
-                update = { pv ->
-                    val cur = playerHolder.value
-                    val curUri = cur?.currentMediaItem?.localConfiguration?.uri?.toString()
-                    if (cur == null || curUri != src) {
-                        cur?.release()
-                        ExoPlayer.Builder(context).build().apply {
-                            setMediaItem(MediaItem.fromUri(src))
-                            prepare()
-                            playWhenReady = false
-                            pv.player = this
-                            playerHolder.value = this
+        if (src != null && collapsed) {
+            /* 收起时整个播放框不参与布局，高度全部让给内容区；播放器实例保留，声音不断 */
+        } else if (src != null) {
+            /* 高度约束必须落在承载 PlayerView 的这一层。
+               以前是一个无约束的 Box 里塞个 16:9 占位兄弟，占位只能撑高不能限高，
+               竖版视频于是按 9:16 自己量到满屏。 */
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(frameAspect.coerceIn(1f, 2.2f)),
+                contentAlignment = Alignment.Center
+            ) {
+                AndroidView(
+                    modifier = Modifier.matchParentSize(),
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = true
+                            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
                         }
-                    } else if (pv.player !== cur) {
-                        pv.player = cur
+                    },
+                    update = { pv ->
+                        val cur = playerHolder.value
+                        val curUri = cur?.currentMediaItem?.localConfiguration?.uri?.toString()
+                        if (cur == null || curUri != src) {
+                            cur?.release()
+                            ExoPlayer.Builder(context).build().apply {
+                                addListener(object : androidx.media3.common.Player.Listener {
+                                    override fun onVideoSizeChanged(vs: androidx.media3.common.VideoSize) {
+                                        onVideoSize(vs.width, vs.height)
+                                    }
+                                })
+                                setMediaItem(MediaItem.fromUri(src))
+                                prepare()
+                                playWhenReady = false
+                                pv.player = this
+                                playerHolder.value = this
+                            }
+                        } else if (pv.player !== cur) {
+                            pv.player = cur
+                        }
                     }
-                }
-            )
-            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)) // 约束播放器高度
+                )
+            }
         } else {
             Column(
                 Modifier.fillMaxWidth().height(190.dp),
