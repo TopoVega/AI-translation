@@ -216,65 +216,79 @@ private fun PlayerArea(
             /* 缩放下限取两者更保守的：既不低于 30%，也不低于 110dp——
                小屏上 30% 可能已经只剩一条缝，那就按 110dp 兜住 */
             val low = maxOf(MIN_SHRINK, with(dens) { MIN_PLAYER_H.dp.toPx() } / natPx)
-            Box(
-                Modifier.fillMaxWidth().height((natural * shrink).coerceAtLeast(MIN_PLAYER_H.dp))
-                    .background(Color(0xFF0E1726)),
-                contentAlignment = Alignment.Center
-            ) {
-                AndroidView(
-                    modifier = Modifier.matchParentSize(),
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            useController = true
-                            resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        }
-                    },
-                    update = { pv ->
-                        val cur = playerHolder.value
-                        val curUri = cur?.currentMediaItem?.localConfiguration?.uri?.toString()
-                        if (cur == null || curUri != src) {
-                            cur?.release()
-                            ExoPlayer.Builder(context).build().apply {
-                                addListener(object : androidx.media3.common.Player.Listener {
-                                    override fun onVideoSizeChanged(vs: androidx.media3.common.VideoSize) {
-                                        onVideoSize(vs.width, vs.height)
-                                    }
-                                })
-                                setMediaItem(MediaItem.fromUri(src))
-                                prepare()
-                                playWhenReady = false
-                                pv.player = this
-                                playerHolder.value = this
+            /* BoxWithConstraints 渲染出来是个 Box，只会把子节点叠在一起，不会上下排。
+               之前视频和把手直接做它的两个孩子，把手压在画面上，手势被 PlayerView
+               的控制层吃掉——表现就是"滑了完全没反应"。测量留给它，排布交给这个 Column。 */
+            Column(Modifier.fillMaxWidth()) {
+                Box(
+                    Modifier.fillMaxWidth().height((natural * shrink).coerceAtLeast(MIN_PLAYER_H.dp))
+                        .background(Color(0xFF0E1726)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        modifier = Modifier.matchParentSize(),
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                useController = true
+                                resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
                             }
-                        } else if (pv.player !== cur) {
-                            pv.player = cur
-                        }
-                    }
-                )
-            }
-            /* 把手放在画面外：落在画面上的手势会被 PlayerView 自己的控制层吃掉 */
-            val liveShrink = rememberUpdatedState(shrink)
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 28.dp)
-                    .pointerInput(frameAspect, natPx) {
-                        detectVerticalDragGestures(
-                            /* 上划 dy 为负 → 缩小；换算成自然高度的百分比，手感与视频大小无关。
-                               这里必须读 rememberUpdatedState：pointerInput 的 lambda 不随重组重建，
-                               直接读 shrink 会整段拖拽都基于起手时的旧值算。 */
-                            onVerticalDrag = { _, dy ->
-                                onShrink((liveShrink.value + dy / natPx).coerceIn(low, 1f))
+                        },
+                        update = { pv ->
+                            val cur = playerHolder.value
+                            val curUri = cur?.currentMediaItem?.localConfiguration?.uri?.toString()
+                            if (cur == null || curUri != src) {
+                                cur?.release()
+                                ExoPlayer.Builder(context).build().apply {
+                                    addListener(object : androidx.media3.common.Player.Listener {
+                                        override fun onVideoSizeChanged(vs: androidx.media3.common.VideoSize) {
+                                            onVideoSize(vs.width, vs.height)
+                                        }
+                                    })
+                                    setMediaItem(MediaItem.fromUri(src))
+                                    prepare()
+                                    playWhenReady = false
+                                    pv.player = this
+                                    playerHolder.value = this
+                                }
+                            } else if (pv.player !== cur) {
+                                pv.player = cur
                             }
-                        )
-                    }
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onShrink(if (shrink > 0.99f) 0.6f.coerceAtLeast(low) else 1f) }
-                    .padding(vertical = 5.dp),
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Text(
-                    if (shrink > 0.99f) "⌃ 上划缩小视频" else "视频 ${(shrink * 100).toInt()}% · 点击还原",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.outline
-                )
+                        }
+                    )
+                }
+                val liveShrink = rememberUpdatedState(shrink)
+                /* 通宽 34dp 的抓取条，比一行小字好命中；点按放在文字上，
+                   不和拖拽抢同一个节点的手势 */
+                Row(
+                    Modifier.fillMaxWidth().height(34.dp)
+                        .pointerInput(natPx, low) {
+                            detectVerticalDragGestures(
+                                /* 上划 dy 为负 → 缩小；换算成自然高度的百分比，手感与视频大小无关。
+                                   必须读 rememberUpdatedState：pointerInput 的 lambda 不随重组重建，
+                                   直接读 shrink 会让整段拖拽都基于起手时的旧值算。 */
+                                onVerticalDrag = { _, dy ->
+                                    onShrink((liveShrink.value + dy / natPx).coerceIn(low, 1f))
+                                }
+                            )
+                        },
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.width(46.dp).height(5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(MaterialTheme.colorScheme.outlineVariant)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        if (shrink > 0.99f) "上划缩小视频" else "视频 ${(shrink * 100).toInt()}% · 点击还原",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onShrink(if (shrink > 0.99f) 0.6f.coerceAtLeast(low) else 1f) }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
             }
         }
     } else {
