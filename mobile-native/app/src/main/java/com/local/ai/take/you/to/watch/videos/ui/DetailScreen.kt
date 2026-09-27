@@ -46,8 +46,6 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -65,6 +63,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,6 +73,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import android.view.View
 import com.local.ai.take.you.to.watch.videos.App
 import com.local.ai.take.you.to.watch.videos.data.Ai
 import com.local.ai.take.you.to.watch.videos.data.Record
@@ -133,21 +133,12 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
     var shrink by remember(r.id) { mutableStateOf(1f) }
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(r.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 17.sp) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
-            )
-        },
+        /* 顶栏整条去掉：标题与返回改画在视频画面里（见 PlayerArea 的覆盖层），
+           省下的是"状态栏下面又一条 56dp"的空白。Scaffold 仍负责把状态栏高度让出来。 */
         containerColor = MaterialTheme.colorScheme.background
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            PlayerArea(r, src, player, frameAspect, shrink, { shrink = it }) { vw, vh ->
+            PlayerArea(r, src, player, frameAspect, shrink, onBack, { shrink = it }) { vw, vh ->
                 if (vw > 0 && vh > 0) frameAspect = (vw.toFloat() / vh).coerceAtLeast(1f)
             }
             var searching by remember(r.id) { mutableStateOf(false) }
@@ -196,6 +187,9 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
    shrink 由把手上的竖向拖拽连续调节：视频等比例缩小、左右留黑边，画面不消失。 */
 private const val MIN_SHRINK = 0.3f
 private const val MIN_PLAYER_H = 110
+/* 放大上限：屏幕高度的 78%。再大就把手、标签行和至少一行字幕全挤掉了，
+   留一条尾巴——放大到极限时仍然看得见"点击还原"，不至于回不来 */
+private const val MAX_SCREEN_FRACTION = 0.78f
 
 @Composable
 private fun PlayerArea(
@@ -204,25 +198,30 @@ private fun PlayerArea(
     playerHolder: MutableState<ExoPlayer?>,
     frameAspect: Float,
     shrink: Float,
+    onBack: () -> Unit,
     onShrink: (Float) -> Unit,
     onVideoSize: (Int, Int) -> Unit
 ) {
     val context = LocalContext.current
     val dens = LocalDensity.current
+    val screenH = LocalConfiguration.current.screenHeightDp.dp
     if (src != null) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val natural = maxWidth / frameAspect.coerceIn(1.15f, 2.2f)
             val natPx = with(dens) { natural.toPx() }.coerceAtLeast(1f)
-            /* 缩放下限取两者更保守的：既不低于 30%，也不低于 110dp——
-               小屏上 30% 可能已经只剩一条缝，那就按 110dp 兜住 */
+            /* 缩放下限取两者更保守的：既不低于 30%，也不低于 110dp；
+               上限提到接近全屏——竖版视频的"自然高度"只是正方形，
+               原先按它封顶，想放大到全屏反而做不到 */
             val low = maxOf(MIN_SHRINK, with(dens) { MIN_PLAYER_H.dp.toPx() } / natPx)
+            val maxH = screenH * MAX_SCREEN_FRACTION
+            val high = with(dens) { maxH.toPx() } / natPx
+            val curH = (natural * shrink).coerceIn(MIN_PLAYER_H.dp, maxH)
             /* BoxWithConstraints 渲染出来是个 Box，只会把子节点叠在一起，不会上下排。
-               之前视频和把手直接做它的两个孩子，把手压在画面上，手势被 PlayerView
-               的控制层吃掉——表现就是"滑了完全没反应"。测量留给它，排布交给这个 Column。 */
+               测量留给它，排布交给这个 Column：视频在上、把手在下。 */
             Column(Modifier.fillMaxWidth()) {
+                var ctrlVisible by remember(r.id) { mutableStateOf(false) }
                 Box(
-                    Modifier.fillMaxWidth().height((natural * shrink).coerceAtLeast(MIN_PLAYER_H.dp))
-                        .background(Color(0xFF0E1726)),
+                    Modifier.fillMaxWidth().height(curH).background(Color(0xFF0E1726)),
                     contentAlignment = Alignment.Center
                 ) {
                     AndroidView(
@@ -231,6 +230,11 @@ private fun PlayerArea(
                             PlayerView(ctx).apply {
                                 useController = true
                                 resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                setControllerVisibilityListener(
+                                    androidx.media3.ui.PlayerView.ControllerVisibilityListener { v ->
+                                        ctrlVisible = v == View.VISIBLE
+                                    }
+                                )
                             }
                         },
                         update = { pv ->
@@ -255,19 +259,42 @@ private fun PlayerArea(
                             }
                         }
                     )
+                    /* 返回键常驻：标题跟着控制层走，但退路不能被藏掉 */
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.align(Alignment.TopStart).padding(2.dp)
+                            .background(Color(0x66000000), RoundedCornerShape(50))
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+                    }
+                    if (ctrlVisible) {
+                        Text(
+                            r.name,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.align(Alignment.CenterStart)
+                                .fillMaxWidth(0.68f)
+                                .padding(start = 54.dp, top = 6.dp, bottom = 6.dp)
+                                .background(Color(0x99000000), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
                 }
                 val liveShrink = rememberUpdatedState(shrink)
                 /* 通宽 34dp 的抓取条，比一行小字好命中；点按放在文字上，
                    不和拖拽抢同一个节点的手势 */
                 Row(
                     Modifier.fillMaxWidth().height(34.dp)
-                        .pointerInput(natPx, low) {
+                        .pointerInput(natPx, low, high) {
                             detectVerticalDragGestures(
-                                /* 上划 dy 为负 → 缩小；换算成自然高度的百分比，手感与视频大小无关。
-                                   必须读 rememberUpdatedState：pointerInput 的 lambda 不随重组重建，
-                                   直接读 shrink 会让整段拖拽都基于起手时的旧值算。 */
+                                /* 手指位移与边界位移 1:1：上划缩小、下划放大，
+                                   换算成自然高度的比例，手感与视频大小无关。
+                                   必须读 rememberUpdatedState：pointerInput 的 lambda
+                                   不随重组重建，直接读 shrink 会整段拖拽基于起手旧值。 */
                                 onVerticalDrag = { _, dy ->
-                                    onShrink((liveShrink.value + dy / natPx).coerceIn(low, 1f))
+                                    onShrink((liveShrink.value + dy / natPx).coerceIn(low, high))
                                 }
                             )
                         },
@@ -281,17 +308,30 @@ private fun PlayerArea(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        if (shrink > 0.99f) "上划缩小视频" else "视频 ${(shrink * 100).toInt()}% · 点击还原",
+                        "视频 ${(curH / maxH * 100).toInt()}% · 点击还原",
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable { onShrink(if (shrink > 0.99f) 0.6f.coerceAtLeast(low) else 1f) }
+                            .clickable { onShrink(1f) }
                             .padding(horizontal = 6.dp, vertical = 4.dp)
                     )
                 }
             }
         }
     } else {
+        /* 没有画面可叠加时，返回与标题只能自己占一行 */
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+            }
+            Text(
+                r.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                fontSize = 16.sp, modifier = Modifier.weight(1f).padding(end = 8.dp)
+            )
+        }
         Column(
             Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF0E1726)),
             horizontalAlignment = Alignment.CenterHorizontally,
