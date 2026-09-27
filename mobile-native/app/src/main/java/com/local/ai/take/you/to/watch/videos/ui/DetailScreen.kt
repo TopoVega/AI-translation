@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -64,6 +65,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +81,7 @@ import com.local.ai.take.you.to.watch.videos.data.St
 import com.local.ai.take.you.to.watch.videos.media.decodeSampled
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -123,10 +126,11 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
         }
     }
     /* 竖版视频原先按自身比例量到满屏高，把转写整块顶出屏幕且划不上来。
-       frameAspect 是播放框的宽高比：横屏跟随视频，竖屏夹成正方形，保证列表始终有位置。
-       collapsed 是"上滑收起"——收起后播放框不占高度，整屏留给转写。 */
+       frameAspect 是播放框的宽高比：横屏跟随视频，竖屏夹到接近方形，保证列表始终有位置。
+       shrink 是上划带来的连续缩放：视频等比例缩小（FIT 模式左右自动留黑边），
+       画面一直在，只是腾出更多高度给转写——不是把视频藏掉。 */
     var frameAspect by remember(r.id) { mutableStateOf(16f / 9f) }
-    var collapsed by remember(r.id) { mutableStateOf(false) }
+    var shrink by remember(r.id) { mutableStateOf(1f) }
 
     Scaffold(
         topBar = {
@@ -143,34 +147,8 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
         containerColor = MaterialTheme.colorScheme.background
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            PlayerArea(r, src, player, collapsed, frameAspect) { vw, vh ->
+            PlayerArea(r, src, player, frameAspect, shrink, { shrink = it }) { vw, vh ->
                 if (vw > 0 && vh > 0) frameAspect = (vw.toFloat() / vh).coerceAtLeast(1f)
-            }
-            if (src != null) {
-                /* 把手放在播放框外面：播放器自己的控制层会吃掉落在画面上的手势 */
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 28.dp)
-                        .pointerInput(r.id) {
-                            var dy = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { dy = 0f },
-                                onVerticalDrag = { _, d -> dy += d },
-                                onDragEnd = {
-                                    if (dy < -56f) collapsed = true else if (dy > 56f) collapsed = false
-                                },
-                                onDragCancel = { }
-                            )
-                        }
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { collapsed = !collapsed }
-                        .padding(vertical = 5.dp),
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Text(
-                        if (collapsed) "⌄ 下拉展开视频" else "⌃ 上划收起视频",
-                        fontSize = 12.sp, color = MaterialTheme.colorScheme.outline
-                    )
-                }
             }
             var searching by remember(r.id) { mutableStateOf(false) }
             var kw by remember(r.id) { mutableStateOf("") }
@@ -213,29 +191,34 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
     }
 }
 
-/* ---------- 播放区 ---------- */
+/* ---------- 播放区 ----------
+   高度 = 自然高度 × shrink。自然高度由视频真实比例算出（竖屏夹到接近方形），
+   shrink 由把手上的竖向拖拽连续调节：视频等比例缩小、左右留黑边，画面不消失。 */
+private const val MIN_SHRINK = 0.3f
+private const val MIN_PLAYER_H = 110
+
 @Composable
 private fun PlayerArea(
     r: Record,
     src: String?,
     playerHolder: MutableState<ExoPlayer?>,
-    collapsed: Boolean,
     frameAspect: Float,
+    shrink: Float,
+    onShrink: (Float) -> Unit,
     onVideoSize: (Int, Int) -> Unit
 ) {
     val context = LocalContext.current
-    Box(
-        Modifier.fillMaxWidth().background(Color(0xFF0E1726)),
-        contentAlignment = Alignment.Center
-    ) {
-        if (src != null && collapsed) {
-            /* 收起时整个播放框不参与布局，高度全部让给内容区；播放器实例保留，声音不断 */
-        } else if (src != null) {
-            /* 高度约束必须落在承载 PlayerView 的这一层。
-               以前是一个无约束的 Box 里塞个 16:9 占位兄弟，占位只能撑高不能限高，
-               竖版视频于是按 9:16 自己量到满屏。 */
+    val dens = LocalDensity.current
+    if (src != null) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val natural = maxWidth / frameAspect.coerceIn(1.15f, 2.2f)
+            val natPx = with(dens) { natural.toPx() }.coerceAtLeast(1f)
+            /* 缩放下限取两者更保守的：既不低于 30%，也不低于 110dp——
+               小屏上 30% 可能已经只剩一条缝，那就按 110dp 兜住 */
+            val low = maxOf(MIN_SHRINK, with(dens) { MIN_PLAYER_H.dp.toPx() } / natPx)
             Box(
-                Modifier.fillMaxWidth().aspectRatio(frameAspect.coerceIn(1f, 2.2f)),
+                Modifier.fillMaxWidth().height((natural * shrink).coerceAtLeast(MIN_PLAYER_H.dp))
+                    .background(Color(0xFF0E1726)),
                 contentAlignment = Alignment.Center
             ) {
                 AndroidView(
@@ -269,31 +252,55 @@ private fun PlayerArea(
                     }
                 )
             }
-        } else {
-            Column(
-                Modifier.fillMaxWidth().height(190.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Text("🎬", fontSize = 34.sp)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    when {
-                        r.caching -> "正在缓存到手机…\n完成后可离线观看"
-                        r.mediaKey.isEmpty() -> "视频还未下载完成"
-                        r.cacheSkipped -> "已按你的清理从手机移除\n电脑在线时可直接流式播放"
-                        else -> "电脑在线，可直接流式播放\n手机缓存尚未完成"
-                    },
-                    color = Color(0xFF8FA3C2), fontSize = 13.sp, lineHeight = 19.sp,
-                    modifier = Modifier.padding(horizontal = 30.dp)
-                )
-                /* 自动缓存失败（当时断网/空间不足）或被用户清过，留一次手动重试 */
-                if (!r.caching && r.mediaKey.isNotEmpty() && r.localFile.isEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedButton(onClick = { App.get.store.cacheVideo(r.id, manual = true) }) {
-                        Text(if (r.cacheSkipped) "重新缓存到手机" else "重试缓存到手机",
-                            fontSize = 13.sp, color = Color.White)
+            /* 把手放在画面外：落在画面上的手势会被 PlayerView 自己的控制层吃掉 */
+            val liveShrink = rememberUpdatedState(shrink)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 28.dp)
+                    .pointerInput(frameAspect, natPx) {
+                        detectVerticalDragGestures(
+                            /* 上划 dy 为负 → 缩小；换算成自然高度的百分比，手感与视频大小无关。
+                               这里必须读 rememberUpdatedState：pointerInput 的 lambda 不随重组重建，
+                               直接读 shrink 会整段拖拽都基于起手时的旧值算。 */
+                            onVerticalDrag = { _, dy ->
+                                onShrink((liveShrink.value + dy / natPx).coerceIn(low, 1f))
+                            }
+                        )
                     }
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onShrink(if (shrink > 0.99f) 0.6f.coerceAtLeast(low) else 1f) }
+                    .padding(vertical = 5.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    if (shrink > 0.99f) "⌃ 上划缩小视频" else "视频 ${(shrink * 100).toInt()}% · 点击还原",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.outline
+                )
+            }
+        }
+    } else {
+        Column(
+            Modifier.fillMaxWidth().height(190.dp).background(Color(0xFF0E1726)),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text("🎬", fontSize = 34.sp)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                when {
+                    r.caching -> "正在缓存到手机…\n完成后可离线观看"
+                    r.mediaKey.isEmpty() -> "视频还未下载完成"
+                    r.cacheSkipped -> "已按你的清理从手机移除\n电脑在线时可直接流式播放"
+                    else -> "电脑在线，可直接流式播放\n手机缓存尚未完成"
+                },
+                color = Color(0xFF8FA3C2), fontSize = 13.sp, lineHeight = 19.sp,
+                modifier = Modifier.padding(horizontal = 30.dp)
+            )
+            /* 自动缓存失败（当时断网/空间不足）或被用户清过，留一次手动重试 */
+            if (!r.caching && r.mediaKey.isNotEmpty() && r.localFile.isEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(onClick = { App.get.store.cacheVideo(r.id, manual = true) }) {
+                    Text(if (r.cacheSkipped) "重新缓存到手机" else "重试缓存到手机",
+                        fontSize = 13.sp, color = Color.White)
                 }
             }
         }
@@ -336,20 +343,21 @@ private fun TranscriptPane(
         else rows.mapIndexed { i, row -> TItem.Row(row, i) }.filter { it.row.text.contains(kw) }
     }
     val listState = rememberLazyListState()
+    val cs = rememberCoroutineScope()
 
     val activeIdx = remember(rows, posSec) {
         var idx = -1
         for (i in rows.indices) if (rows[i].t <= posSec) idx = i
         idx
     }
-    LaunchedEffect(activeIdx, items.size) {
-        if (activeIdx >= 0 && !listState.isScrollInProgress && kw.isEmpty()) {
-            val target = items.indexOfFirst { it is TItem.Row && it.idx == activeIdx }
-            if (target >= 0) listState.animateScrollToItem((target - 2).coerceAtLeast(0))
-        }
-    }
+    /* 播放到哪就滚到哪很吵：正在读前面的字幕时会被强行拽走。
+       改成按钮——当前句仍然高亮，想看它再手动跳。 */
+    val target = if (kw.isEmpty()) items.indexOfFirst { it is TItem.Row && it.idx == activeIdx } else -1
+    val firstVisible = listState.firstVisibleItemIndex
+    val offTrack = target >= 0 && (firstVisible < target - 2 || firstVisible > target + 2)
 
-    Column(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize()) {
+      Column(Modifier.fillMaxSize()) {
         if (searching) {
             OutlinedTextField(
                 value = kw,
@@ -367,7 +375,7 @@ private fun TranscriptPane(
             else -> LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 24.dp)
+                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 64.dp)
             ) {
                 itemsIndexed(items, key = { _, it ->
                     when (it) { is TItem.Row -> "r${it.idx}"; is TItem.Frame -> "f${it.t}" }
@@ -385,6 +393,21 @@ private fun TranscriptPane(
                         is TItem.Frame -> FrameCard(r.id, item.t, playerHolder)
                     }
                 }
+            }
+        }
+      }
+        if (offTrack) {
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.primary)
+                    .clickable {
+                        val to = (target - 2).coerceAtLeast(0)
+                        cs.launch { listState.animateScrollToItem(to) }
+                    }
+                    .padding(horizontal = 13.dp, vertical = 9.dp)
+            ) {
+                Text("⌖ 当前字幕", fontSize = 13.sp, color = Color.White)
             }
         }
     }
