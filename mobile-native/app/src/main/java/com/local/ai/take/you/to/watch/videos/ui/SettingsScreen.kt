@@ -25,6 +25,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.local.ai.take.you.to.watch.videos.App
@@ -206,6 +208,96 @@ fun SettingsScreen(onOpenCache: () -> Unit) {
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
                     lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp)
                 )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        /* ---- 手机直连大模型（可选） ---- */
+        val cs = rememberCoroutineScope()
+        var directOn by remember { mutableStateOf(app.prefs.aiDirectOn) }
+        var dBase by remember { mutableStateOf(app.prefs.aiBase) }
+        var dKey by remember { mutableStateOf(app.prefs.aiKey) }
+        var dModel by remember { mutableStateOf(app.prefs.aiModel) }
+        var dMsg by remember { mutableStateOf("") }
+        var dBusy by remember { mutableStateOf(false) }
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("手机直连大模型", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Text(
+                            "开了之后不用连电脑也能出纪要和问答；关掉则一切照旧走电脑。",
+                            fontSize = 12.sp, color = MaterialTheme.colorScheme.outline, lineHeight = 17.sp
+                        )
+                    }
+                    Switch(checked = directOn, onCheckedChange = {
+                        directOn = it; app.prefs.aiDirectOn = it; dMsg = ""
+                    })
+                }
+                if (directOn) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = dBase,
+                        onValueChange = { dBase = it; app.prefs.aiBase = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("接口地址（OpenAI 兼容）") },
+                        placeholder = { Text("https://open.bigmodel.cn/api/paas/v4") },
+                        singleLine = true, shape = RoundedCornerShape(12.dp)
+                    )
+                    OutlinedTextField(
+                        value = dKey,
+                        onValueChange = { dKey = it; app.prefs.aiKey = it },
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        label = { Text("API Key") },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    OutlinedTextField(
+                        value = dModel,
+                        onValueChange = { dModel = it; app.prefs.aiModel = it },
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        label = { Text("模型名（留空 = glm-4-air）") },
+                        singleLine = true, shape = RoundedCornerShape(12.dp)
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(enabled = !dBusy, onClick = {
+                            dMsg = ""; dBusy = true
+                            cs.launch {
+                                dMsg = try {
+                                    "✓ " + com.local.ai.take.you.to.watch.videos.net.AiHub
+                                        .testDirect(com.local.ai.take.you.to.watch.videos.net.AiHub.cfg(app.prefs))
+                                } catch (e: Exception) {
+                                    "✗ " + (e.message ?: e.javaClass.simpleName)
+                                }
+                                dBusy = false
+                            }
+                        }) { Text(if (dBusy) "测试中…" else "测试连接") }
+                        Text(
+                            "今日已用 ${app.prefs.aiCallsToday()} 次",
+                            fontSize = 12.sp, color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                    if (dMsg.isNotEmpty()) {
+                        Text(
+                            dMsg, fontSize = 12.sp, lineHeight = 18.sp,
+                            color = if (dMsg.startsWith("✓")) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    Text(
+                        "Key 只写进这台手机的私有存储，不会打进安装包、也不会上传到任何地方。" +
+                            "代价是：手机丢失或被 root 后 Key 有暴露风险，且这台设备上的调用" +
+                            "不再受电脑那份预算与缓存约束（本地限 ${com.local.ai.take.you.to.watch.videos.net.AiHub.DAY_LIMIT} 次/天）。",
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.outline,
+                        lineHeight = 16.sp, modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
             }
         }
 

@@ -24,6 +24,39 @@ class Prefs(ctx: Context) {
         } catch (e: Exception) { mutableListOf() }
         set(v) { sp.edit().putString("ts_servers", gson.toJson(v.distinct())).apply() }
 
+    /* ---------- 手机直连大模型（可选） ----------
+       Key 由用户在 App 里手输，只进 MODE_PRIVATE 的私有偏好文件：
+       不写进 APK（apk 是签名 zip，谁拿到都能解出 Key），也不下发给别的设备。
+       代价是这台手机丢了/被 root，Key 就有暴露风险——所以同时记一个当日调用数兜底。 */
+    var aiDirectOn: Boolean
+        get() = sp.getBoolean("ai_direct_on", false)
+        set(v) { sp.edit().putBoolean("ai_direct_on", v).apply() }
+
+    var aiBase: String
+        get() = (sp.getString("ai_base", "") ?: "").trim().trimEnd('/')
+        set(v) { sp.edit().putString("ai_base", v.trim().trimEnd('/')).apply() }
+
+    var aiKey: String
+        get() = sp.getString("ai_key", "") ?: ""
+        set(v) { sp.edit().putString("ai_key", v.trim()).apply() }
+
+    var aiModel: String
+        get() = (sp.getString("ai_model", "") ?: "").trim()
+        set(v) { sp.edit().putString("ai_model", v.trim()).apply() }
+
+    /* 当日调用计数：手机上的东西容易被连点，账单不该靠自觉 */
+    fun aiCallsToday(): Int {
+        return if (sp.getString("ai_day", null) == today()) sp.getInt("ai_calls", 0) else 0
+    }
+
+    fun aiCallUsed(): Int {
+        val n = aiCallsToday() + 1
+        sp.edit().putString("ai_day", today()).putInt("ai_calls", n).apply()
+        return n
+    }
+
+    private fun today(): String = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+
     fun addLog(line: String) {
         val logs = ArrayList(readLog())
         logs.add(line)

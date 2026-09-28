@@ -77,8 +77,13 @@ import androidx.media3.ui.PlayerView
 import android.view.View
 import com.local.ai.take.you.to.watch.videos.App
 import com.local.ai.take.you.to.watch.videos.data.Ai
+import com.local.ai.take.you.to.watch.videos.data.AiMinutes
+import com.local.ai.take.you.to.watch.videos.data.Json
 import com.local.ai.take.you.to.watch.videos.data.Record
 import com.local.ai.take.you.to.watch.videos.data.St
+import com.local.ai.take.you.to.watch.videos.net.AiHub
+import com.local.ai.take.you.to.watch.videos.net.AiMode
+import com.local.ai.take.you.to.watch.videos.net.AiSrc
 import com.local.ai.take.you.to.watch.videos.media.decodeSampled
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.rememberCoroutineScope
@@ -616,39 +621,27 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
     }
     val app = App.get
     val cs = rememberCoroutineScope()
-    var aiOn by remember { mutableStateOf(false) }
-    var cfgModel by remember { mutableStateOf("") }
     /* 为什么没有 AI 内容，必须说得出是哪一种。以前一律静默回落到本地算法摘要，
-       用户看到的就只有"AI 纪要没做好"，分不清是没配置、没连上还是没生成。 */
-    var aiWhy by remember(r.id) { mutableStateOf("") }
+       用户看到的就只有"AI 纪要没做好"，分不清是没配置、没连上还是没生成。
+       直连和走电脑两条路的差别也收在 AiHub 里，界面只看到一个 mode。 */
+    var mode by remember(r.id) { mutableStateOf(AiMode(AiSrc.OFF, "", "")) }
     var busy by remember(r.id) { mutableStateOf(false) }
     var pct by remember(r.id) { mutableStateOf(0) }
     var stage by remember(r.id) { mutableStateOf("") }
     var err by remember(r.id) { mutableStateOf("") }
+    val aiOn = mode.src != AiSrc.OFF
     val mins = remember(r.minutesJson) { Ai.parseMinutes(r.minutesJson) }
     val parseFailed = r.minutesJson.isNotEmpty() && mins == null
     val seekTo: (Int) -> Unit = { sec -> player.value?.seekTo(sec * 1000L) }
 
-    LaunchedEffect(r.id) {
-        try {
-            val j = app.api.aiStatus()
-            if (j == null) {
-                aiWhy = "连不上电脑端的 AI 服务。请确认电脑上的「AI带你看视频」正在运行，" +
-                    "并且是在本次更新之后重启过的（旧进程没有 AI 接口）。"
-            } else {
-                aiOn = j.optBoolean("enabled")
-                cfgModel = j.optString("model")
-                if (!aiOn) aiWhy = "电脑端还没配置大模型：在电脑端「设置 → AI 能力」里填写接口地址与 Key。"
-            }
-        } catch (e: Exception) {
-            aiWhy = "读取 AI 状态失败：" + (e.message ?: e.javaClass.simpleName)
-        }
+    LaunchedEffect(r.id, app.prefs.aiDirectOn, app.prefs.aiBase) {
+        mode = AiHub.mode(app.prefs, app.api)
     }
 
-    fun persist(j: JSONObject) {
+    fun persist(m: AiMinutes) {
         app.store.update(r.id) {
-            it.minutesJson = j.toString()
-            it.aiModel = j.optString("model", cfgModel)
+            it.minutesJson = Json.gson.toJson(m)
+            it.aiModel = mode.model
         }
     }
 
@@ -656,24 +649,9 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
         busy = true; err = ""; pct = 0; stage = ""
         cs.launch {
             try {
-                val j = app.api.aiMinutes(r.fullText, r.duration, r.transcript.toList(), force)
-                val jobId = j.optString("job")
-                if (j.optBoolean("async") && jobId.isNotEmpty()) {
-                    /* 长文本在电脑上跑 map-reduce，手机只轮询真实百分比 */
-                    while (isActive) {
-                        delay(1200)
-                        val s = app.api.aiMinutesStatus(jobId) ?: continue
-                        pct = s.optInt("percent"); stage = s.optString("stage")
-                        when (s.optString("status")) {
-                            "done" -> {
-                                val res = s.optJSONObject("result")
-                                if (res != null) persist(res) else err = "服务端没带回纪要"
-                                break
-                            }
-                            "error" -> { err = s.optString("error", "生成失败"); break }
-                        }
-                    }
-                } else persist(j)
+                persist(AiHub.minutes(
+                    app.prefs, app.api, r.fullText, r.duration, r.transcript.toList(), force
+                ) { p, s -> pct = p; stage = s })
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -754,7 +732,8 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
                             }
                         }
                         Text(
-                            "由电脑端 ${r.aiModel.ifEmpty { cfgModel }.ifEmpty { "大模型" }} 生成，" +
+                            (if (mode.src == AiSrc.DIRECT) "由本机直连 " else "由电脑端 ") +
+                                "${r.aiModel.ifEmpty { mode.model }.ifEmpty { "大模型" }} 生成，" +
                                 "可能不准确；点时间轴可跳到转写处核对。",
                             fontSize = 11.sp, color = MaterialTheme.colorScheme.outline,
                             modifier = Modifier.padding(top = 8.dp)
@@ -793,7 +772,7 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
                                     )
                                 } else CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                                 Text(
-                                    "电脑上正在整篇归纳" + stage + "：" + pct + "%",
+                                    (if (mode.src == AiSrc.DIRECT) "本机正在归纳 " else "电脑上正在整篇归纳 ") + stage + "：" + pct + "%",
                                     fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp)
                                 )
                             } else {
@@ -805,7 +784,7 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
                             Spacer(Modifier.height(12.dp))
                         } else {
                             Text(
-                                aiWhy.ifEmpty { "电脑端尚未开启 AI 能力。" } + "下面这份是本地算法摘出来的，不是大模型写的。",
+                                mode.why.ifEmpty { "尚未开启 AI 能力。" } + "下面这份是本地算法摘出来的，不是大模型写的。",
                                 fontSize = 12.sp, color = MaterialTheme.colorScheme.error, lineHeight = 18.sp
                             )
                             Spacer(Modifier.height(12.dp))
@@ -856,16 +835,17 @@ private data class QMsg(val role: String, val text: String, val cites: Set<Int> 
 private fun QAPane(r: Record, player: MutableState<ExoPlayer?>) {
     val app = App.get
     val cs = rememberCoroutineScope()
-    var aiOn by remember { mutableStateOf(false) }
+    var mode by remember(r.id) { mutableStateOf(AiMode(AiSrc.OFF, "", "")) }
     var pending by remember(r.id) { mutableStateOf(false) }
     val qa = remember(r.id) {
         mutableStateListOf(QMsg("ai", "我是本条记录的 AI 助手，可以帮你总结要点、按原文找依据。"))
     }
     var input by remember { mutableStateOf("") }
     val seekTo: (Int) -> Unit = { sec -> player.value?.seekTo(sec * 1000L) }
+    val aiOn = mode.src != AiSrc.OFF
 
-    LaunchedEffect(r.id) {
-        app.api.aiStatus()?.let { aiOn = it.optBoolean("enabled") }
+    LaunchedEffect(r.id, app.prefs.aiDirectOn, app.prefs.aiBase) {
+        mode = AiHub.mode(app.prefs, app.api)
     }
 
     fun answer(q: String) {
@@ -879,15 +859,15 @@ private fun QAPane(r: Record, player: MutableState<ExoPlayer?>) {
             fun put(m: QMsg) { if (at < qa.size) qa[at] = m }
             if (!aiOn) {
                 delay(60)
-                put(QMsg("ai", "（电脑端未启用大模型，下面只是本地关键词检索）\n" + aiAnswer(q, r.fullText)))
+                put(QMsg("ai", "（未启用大模型：${mode.why.ifEmpty { "尚未配置" }}，下面只是本地关键词检索）\n" +
+                    aiAnswer(q, r.fullText)))
                 pending = false
                 return@launch
             }
             try {
-                val j = app.api.aiAsk(q, r.fullText, r.duration, r.transcript.toList(), r.minutesJson, hist)
-                val cites = HashSet<Int>()
-                j.optJSONArray("cites")?.let { arr -> for (i in 0 until arr.length()) cites.add(arr.getJSONObject(i).optInt("at")) }
-                put(QMsg("ai", j.optString("answer"), cites, true))
+                val a = AiHub.ask(app.prefs, app.api, q, r.fullText, r.duration,
+                    r.transcript.toList(), r.minutesJson, hist)
+                put(QMsg("ai", a.answer, a.cites.toSet(), true))
             } catch (e: Exception) {
                 /* 大模型这条路走不通就退回本地检索，但要说清是哪条路，别把本地结果冒充 AI */
                 put(QMsg("ai", "AI 问答失败：" + (e.message ?: "未知错误") + "\n（下面改用本地关键词检索）\n" + aiAnswer(q, r.fullText), emptySet(), false))

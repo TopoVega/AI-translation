@@ -240,9 +240,11 @@ function extractJSON(text) {
   if (a >= 0 && b > a) { try { return JSON.parse(body.slice(a, b + 1)); } catch (e) {} }
   return null;
 }
-/* 实测：要求秒数，模型常回 "00:12"；也见过 "0:12" / 12 / "12" */
+/* 实测：要求秒数，模型常回 "00:12"；也见过 "0:12" / 12 / "12"。
+   注意这里不能把负数夹成 0：normalizeMinutes 靠 at < 0 丢掉不可信的时间戳，
+   一夹就让那道守卫形同虚设，负数会被画到 00:00 这个"看着合法"的位置上。 */
 function toSeconds(v) {
-  if (typeof v === "number" && isFinite(v)) return Math.max(0, Math.round(v));
+  if (typeof v === "number" && isFinite(v)) return Math.round(v);
   const s = String(v == null ? "" : v).trim();
   if (!s) return null;
   if (/^\d+(\.\d+)?$/.test(s)) return Math.round(Number(s));

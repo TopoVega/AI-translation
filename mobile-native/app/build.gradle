@@ -11,8 +11,8 @@ android {
         applicationId "com.local.ai.take.you.to.watch.videos"
         minSdk 26
         targetSdk 35
-        versionCode 39
-        versionName "3.5.1"
+        versionCode 40
+        versionName "3.6.0"
     }
 
     buildTypes {
@@ -56,4 +56,7 @@ dependencies {
     implementation 'com.google.zxing:core:3.5.3'
     debugImplementation 'androidx.compose.ui:ui-tooling'
     testImplementation 'junit:junit:4.13.2'
+    /* 单元测试跑在 JVM 上，android.jar 里的 org.json 是一抛"not mocked"的空壳；
+       要真测 normalizeMinutes / extractJSON 这类解析逻辑，就得给测试类路径放一份真实现 */
+    testImplementation 'org.json:json:20240303'
 }
