@@ -58,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -259,27 +260,30 @@ private fun PlayerArea(
                             }
                         }
                     )
-                    /* 返回键常驻：标题跟着控制层走，但退路不能被藏掉 */
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.align(Alignment.TopStart).padding(2.dp)
-                            .background(Color(0x66000000), RoundedCornerShape(50))
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
-                    }
+                    /* 返回与标题都在左上角一行，整条跟随控制层显隐，点画面即可唤出 */
                     if (ctrlVisible) {
-                        Text(
-                            r.name,
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.align(Alignment.CenterStart)
-                                .fillMaxWidth(0.68f)
-                                .padding(start = 54.dp, top = 6.dp, bottom = 6.dp)
-                                .background(Color(0x99000000), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
+                        Row(
+                            Modifier.align(Alignment.TopStart).fillMaxWidth().height(52.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color(0xB3000000), Color(0x00000000))
+                                    )
+                                )
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(onClick = onBack) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "返回", tint = Color.White
+                                )
+                            }
+                            Text(
+                                r.name, color = Color.White, fontSize = 14.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 10.dp)
+                            )
+                        }
                     }
                 }
                 val liveShrink = rememberUpdatedState(shrink)
@@ -614,17 +618,30 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
     val cs = rememberCoroutineScope()
     var aiOn by remember { mutableStateOf(false) }
     var cfgModel by remember { mutableStateOf("") }
+    /* 为什么没有 AI 内容，必须说得出是哪一种。以前一律静默回落到本地算法摘要，
+       用户看到的就只有"AI 纪要没做好"，分不清是没配置、没连上还是没生成。 */
+    var aiWhy by remember(r.id) { mutableStateOf("") }
     var busy by remember(r.id) { mutableStateOf(false) }
     var pct by remember(r.id) { mutableStateOf(0) }
     var stage by remember(r.id) { mutableStateOf("") }
     var err by remember(r.id) { mutableStateOf("") }
     val mins = remember(r.minutesJson) { Ai.parseMinutes(r.minutesJson) }
+    val parseFailed = r.minutesJson.isNotEmpty() && mins == null
     val seekTo: (Int) -> Unit = { sec -> player.value?.seekTo(sec * 1000L) }
 
     LaunchedEffect(r.id) {
-        app.api.aiStatus()?.let {
-            aiOn = it.optBoolean("enabled")
-            cfgModel = it.optString("model")
+        try {
+            val j = app.api.aiStatus()
+            if (j == null) {
+                aiWhy = "连不上电脑端的 AI 服务。请确认电脑上的「AI带你看视频」正在运行，" +
+                    "并且是在本次更新之后重启过的（旧进程没有 AI 接口）。"
+            } else {
+                aiOn = j.optBoolean("enabled")
+                cfgModel = j.optString("model")
+                if (!aiOn) aiWhy = "电脑端还没配置大模型：在电脑端「设置 → AI 能力」里填写接口地址与 Key。"
+            }
+        } catch (e: Exception) {
+            aiWhy = "读取 AI 状态失败：" + (e.message ?: e.javaClass.simpleName)
         }
     }
 
@@ -755,8 +772,18 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text(if (aiOn) "✨ AI 纪要" else "内容纪要", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text(
+                            if (aiOn) "✨ AI 纪要" else "内容纪要（本地算法）",
+                            fontWeight = FontWeight.Bold, fontSize = 16.sp
+                        )
                         Spacer(Modifier.height(10.dp))
+                        if (parseFailed) {
+                            Text(
+                                "上一次生成的纪要数据读不出来，重新生成即可。",
+                                fontSize = 12.sp, color = COL_ERR
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
                         if (aiOn) {
                             if (busy) {
                                 if (pct > 0) {
@@ -778,8 +805,8 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
                             Spacer(Modifier.height(12.dp))
                         } else {
                             Text(
-                                "在电脑端「设置 → AI 能力」里填好模型地址与 Key，这里就能生成真实纪要。下面是本地算法摘出来的结果。",
-                                fontSize = 12.sp, color = MaterialTheme.colorScheme.outline, lineHeight = 18.sp
+                                aiWhy.ifEmpty { "电脑端尚未开启 AI 能力。" } + "下面这份是本地算法摘出来的，不是大模型写的。",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.error, lineHeight = 18.sp
                             )
                             Spacer(Modifier.height(12.dp))
                         }
@@ -852,7 +879,7 @@ private fun QAPane(r: Record, player: MutableState<ExoPlayer?>) {
             fun put(m: QMsg) { if (at < qa.size) qa[at] = m }
             if (!aiOn) {
                 delay(60)
-                put(QMsg("ai", aiAnswer(q, r.fullText)))
+                put(QMsg("ai", "（电脑端未启用大模型，下面只是本地关键词检索）\n" + aiAnswer(q, r.fullText)))
                 pending = false
                 return@launch
             }
