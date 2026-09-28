@@ -856,6 +856,15 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && req.url.startsWith("/api/ai/status")) {
     return sendJSON(res, 200, ai.status());
   }
+  /* 手机直连要填 Key，五十多个字符在手机上敲不现实，所以给一次同步机会。
+     注意这与 /api/ai/config 相反：那个只许本机写，这个必须能让手机读到，
+     因此凡是拿到令牌的局域网设备都能取走 Key——每次取都打一行日志，别让它悄悄发生。 */
+  if (req.method === "GET" && req.url.split("?")[0] === "/api/ai/key") {
+    const c = ai.config();
+    if (!c.enabled) return sendJSON(res, 409, { error: "电脑端尚未配置大模型" });
+    console.log("[ai] 已向 " + (req.socket.remoteAddress || "?") + " 下发大模型 Key（手机直连同步）");
+    return sendJSON(res, 200, { ok: true, base: c.base, model: c.model, key: c.key });
+  }
   if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/config") {
     /* 写 Key 只允许本机：局域网能改配置就等于能拿走/换掉大模型账号 */
     if (!isLocalReq(req)) return sendJSON(res, 403, { error: "AI 配置只能在电脑本机修改" });

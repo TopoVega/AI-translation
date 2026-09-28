@@ -345,6 +345,8 @@ function notBoundOnLan(ip) {
   const noCfg = await fetch(`${BASE}/api/ai/minutes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript: TR }) });
   const noCfgBody = await noCfg.json().catch(() => ({}));
   check('未配置时纪要请求 → 503 且提示去哪配', noCfg.status === 503 && /设置/.test(noCfgBody.error || ''), `${noCfg.status} ${JSON.stringify(noCfgBody).slice(0, 60)}`);
+  const noKey = await fetch(`${BASE}/api/ai/key`);
+  check('未配置大模型时 /api/ai/key 返回 409 而不是空对象', noKey.status === 409, String(noKey.status));
 
   console.log('  —— 配好假上游');
   srv.kill(); await sleep(500);
@@ -476,6 +478,11 @@ function notBoundOnLan(ip) {
     check('手机可问答，且引用同样被校正到真实段起点',
       lanAsk.status === 200 && /\[00:20\]/.test(lanAskJ.answer || '') && lanAskJ.cites[0].at === 20,
       `${lanAsk.status} ${JSON.stringify(lanAskJ).slice(0, 70)}`);
+    /* 手机直连要用的 Key 同步端点：这条会下发凭据，行为必须钉住 */
+    const lanKey = await (await fetch(`http://${ip}:${PORT}/api/ai/key`)).json();
+    check('手机可取回直连所需的地址与 Key（就是本机写入的那一份）',
+      lanKey.ok === true && lanKey.key === 'k1' && lanKey.base.includes(String(LLM)),
+      `base=${lanKey.base} keyLen=${(lanKey.key || '').length}`);
   }
 
   srv.kill(); llmSrv.close();

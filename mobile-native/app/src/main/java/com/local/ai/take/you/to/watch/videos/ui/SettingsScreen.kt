@@ -277,6 +277,25 @@ fun SettingsScreen(onOpenCache: () -> Unit) {
                                 dBusy = false
                             }
                         }) { Text(if (dBusy) "测试中…" else "测试连接") }
+                        OutlinedButton(enabled = !dBusy, onClick = {
+                            dMsg = ""; dBusy = true
+                            cs.launch {
+                                val (code, j) = app.api.aiKeyFromPc()
+                                when {
+                                    code == 200 && j.optString("key").isNotEmpty() -> {
+                                        app.prefs.aiBase = j.optString("base")
+                                        app.prefs.aiKey = j.optString("key")
+                                        if (j.optString("model").isNotEmpty()) app.prefs.aiModel = j.optString("model")
+                                        dBase = app.prefs.aiBase; dKey = app.prefs.aiKey; dModel = app.prefs.aiModel
+                                        dMsg = "✓ 已从电脑取回地址与 Key"
+                                    }
+                                    code == 409 -> dMsg = "✗ 电脑端还没配置大模型，先在电脑端「设置 → AI 能力」填好"
+                                    code == 0 -> dMsg = "✗ " + j.optString("error")
+                                    else -> dMsg = "✗ 电脑端拒绝（$code）"
+                                }
+                                dBusy = false
+                            }
+                        }) { Text("从电脑取 Key") }
                         Text(
                             "今日已用 ${app.prefs.aiCallsToday()} 次",
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.outline

@@ -78,6 +78,19 @@ class Api(private val prefs: Prefs) {
         } catch (e: Exception) { null }
     }
 
+    /* 需要区分"电脑明确回了错误"和"根本没连上"时用这个 */
+    private suspend fun getJsonStatus(http: OkHttpClient, u: String): Pair<Int, JSONObject> = withContext(Dispatchers.IO) {
+        try {
+            http.newCall(Request.Builder().url(u).build()).execute().use { r ->
+                val txt = r.body?.string() ?: "{}"
+                val j = try { JSONObject(txt) } catch (e: Exception) { JSONObject() }
+                r.code to j
+            }
+        } catch (e: Exception) {
+            0 to JSONObject().put("error", e.message ?: "连不上电脑")
+        }
+    }
+
     private suspend fun postJson(u: String, body: JSONObject, http: OkHttpClient = client): Pair<Int, JSONObject> = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(u)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
@@ -236,6 +249,11 @@ class Api(private val prefs: Prefs) {
     /* ---------- AI 纪要与问答 ----------
        Key 只驻留在电脑上，手机拿不到也不需要拿到；这里只管发问题和本地转写文本。 */
     suspend fun aiStatus(): JSONObject? = getJson(client, url("/api/ai/status"))
+
+    /* 手机直连要填的 Key 从电脑取一次，省掉在手机上敲五十多个字符。
+       走的是和转写、播放同一套令牌，不是新开一条无鉴权通道。 */
+    suspend fun aiKeyFromPc(): Pair<Int, JSONObject> =
+        getJsonStatus(client, url("/api/ai/key"))
 
     private fun segArray(segments: List<Segment>): org.json.JSONArray = org.json.JSONArray().apply {
         segments.forEach { put(JSONObject().put("start", it.start).put("end", it.end).put("text", it.text)) }

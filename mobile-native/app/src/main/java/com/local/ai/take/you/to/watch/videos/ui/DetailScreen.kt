@@ -144,12 +144,19 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
         containerColor = MaterialTheme.colorScheme.background
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            PlayerArea(r, src, player, frameAspect, shrink, onBack, { shrink = it }) { vw, vh ->
+            /* 标签行也能收起来：三个按钮 + 搜索占一整行，读长字幕时是纯浪费。
+               开关放在缩放栏那一行，收起后仍能随时展开。 */
+            var tabsOpen by remember(r.id) { mutableStateOf(true) }
+            PlayerArea(
+                r, src, player, frameAspect, shrink, onBack,
+                tabsOpen, { tabsOpen = !tabsOpen },
+                { shrink = it }
+            ) { vw, vh ->
                 if (vw > 0 && vh > 0) frameAspect = (vw.toFloat() / vh).coerceAtLeast(1f)
             }
             var searching by remember(r.id) { mutableStateOf(false) }
             var kw by remember(r.id) { mutableStateOf("") }
-            Row(
+            if (tabsOpen) Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -205,6 +212,8 @@ private fun PlayerArea(
     frameAspect: Float,
     shrink: Float,
     onBack: () -> Unit,
+    tabsOpen: Boolean,
+    onToggleTabs: () -> Unit,
     onShrink: (Float) -> Unit,
     onVideoSize: (Int, Int) -> Unit
 ) {
@@ -322,6 +331,15 @@ private fun PlayerArea(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onShrink(1f) }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        if (tabsOpen) "收起标签" else "展开标签",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onToggleTabs() }
                             .padding(horizontal = 6.dp, vertical = 4.dp)
                     )
                 }
@@ -483,7 +501,7 @@ private fun TranscriptRow(row: TRow, active: Boolean, onClick: () -> Unit) {
             .clip(RoundedCornerShape(12.dp))
             .background(if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
         Text(
             fmtClock(row.t),
@@ -492,18 +510,40 @@ private fun TranscriptRow(row: TRow, active: Boolean, onClick: () -> Unit) {
             modifier = Modifier.width(46.dp)
         )
         /* 只显示时间 + 内容：说话人标签对读转写没用，反而占一行 */
-        Text(row.text, Modifier.weight(1f), fontSize = 15.sp, lineHeight = 23.sp)
+        Text(row.text, Modifier.weight(1f), fontSize = 15.sp, lineHeight = 20.sp)
     }
 }
 
+/* 关键帧默认收起：一张 16:9 的图能吃掉小半屏，而多数时候只想看字幕。
+   收起时是一条细栏，展开后右上角给"收起"按钮。位图也只在展开时才解码。 */
 @Composable
 private fun FrameCard(recId: Long, t: Long, playerHolder: androidx.compose.runtime.MutableState<ExoPlayer?>) {
     val f = App.get.store.frameFile(recId, t)
+    var open by remember(f.path) { mutableStateOf(false) }
+    val label = fmtClock(t.toDouble())
+    if (!open) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .clickable { open = true }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "🖼 关键帧 $label", fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.outline
+            )
+            Text("展开 ▾", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+        }
+        return
+    }
     val bmp = remember(f.path, f.lastModified()) { decodeSampled(f, 640, 360) }
     if (bmp == null) return
     Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp)) {
         Image(
-            bmp.asImageBitmap(), contentDescription = "关键帧 " + fmtClock(t.toDouble()),
+            bmp.asImageBitmap(), contentDescription = "关键帧 " + label,
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxWidth()
@@ -517,13 +557,24 @@ private fun FrameCard(recId: Long, t: Long, playerHolder: androidx.compose.runti
                 }
         )
         Text(
-            "▶ " + fmtClock(t.toDouble()),
+            "▶ " + label,
             color = Color.White, fontSize = 11.sp,
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(8.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(Color(0x99000000))
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+        Text(
+            "收起 ▴",
+            color = Color.White, fontSize = 11.sp,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0x99000000))
+                .clickable { open = false }
                 .padding(horizontal = 8.dp, vertical = 3.dp)
         )
     }
