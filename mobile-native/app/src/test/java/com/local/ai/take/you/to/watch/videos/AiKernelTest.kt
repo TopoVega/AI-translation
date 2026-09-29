@@ -1,5 +1,6 @@
 package com.local.ai.take.you.to.watch.videos
 
+import com.local.ai.take.you.to.watch.videos.data.AiSection
 import com.local.ai.take.you.to.watch.videos.data.Segment
 import com.local.ai.take.you.to.watch.videos.net.AiCfg
 import com.local.ai.take.you.to.watch.videos.net.MAP_SYS
@@ -8,6 +9,7 @@ import com.local.ai.take.you.to.watch.videos.net.askSys
 import com.local.ai.take.you.to.watch.videos.net.chunkTranscript
 import com.local.ai.take.you.to.watch.videos.net.extractJSON
 import com.local.ai.take.you.to.watch.videos.net.isGlobalQuestion
+import com.local.ai.take.you.to.watch.videos.net.mergeSections
 import com.local.ai.take.you.to.watch.videos.net.normalizeMinutes
 import com.local.ai.take.you.to.watch.videos.net.recall
 import com.local.ai.take.you.to.watch.videos.net.repairCites
@@ -185,6 +187,31 @@ class AiKernelTest {
         assertEquals("glm-4-flash", AiCfg(base = "b", key = "k", model = "glm-4-air", fastModel = "glm-4-flash").chatModel)
     }
 
+    /* ---------- 时间轴合并（与 web 侧同一组不变量） ---------- */
+
+    @Test
+    fun 时间轴合并不超限升序且去重() {
+        val many = (0..40).map { AiSection(it * 60, "h$it", "t$it") } + AiSection(60, "重复", "应被去掉")
+        val m = mergeSections(many, 10)
+        assertTrue(m.size <= 10)
+        assertTrue(m.zipWithNext().all { (a, b) -> a.at < b.at })
+    }
+
+    @Test
+    fun 时间轴必须保留全片末段而不是只取前10段() {
+        /* 之前坏就坏在这里：33 分钟视频的时间轴停在前 3 分钟 */
+        val many = (0..40).map { AiSection(it * 60, "h", "t") }
+        val m = mergeSections(many, 10)
+        assertEquals(0, m.first().at)
+        assertEquals(2400, m.last().at)
+    }
+
+    @Test
+    fun 未超上限时原样保留且空输入不炸() {
+        assertEquals(listOf(1, 5), mergeSections(listOf(AiSection(5), AiSection(1)), 10).map { it.at })
+        assertTrue(mergeSections(emptyList(), 10).isEmpty())
+    }
+
     /* ---------- 防漂移：两份实现的提示词必须一致 ---------- */
 
     @Test
@@ -203,6 +230,9 @@ class AiKernelTest {
             "≤12字小标题", "该段内容",
             "sections 的 at 必须取自转写里真实出现过的时间戳，按时间升序，取 4-8 段。",
             "这是长视频的一个片段，只总结这个片段本身",
+            /* 合并阶段追加的那句：两份实现都得有，否则长视频时间轴行为会分叉 */
+            "sections 的 at 只能从上面各段已给出的时间戳里选",
+            "本段真实时间戳：",
             "你是视频问答助手", "转写里没有提到", "回答控制在 300 字内"
         ).forEach {
             assertTrue("web/ai.js 里找不到这句提示词：$it —— 两份实现开始漂移了", flat.contains(it))

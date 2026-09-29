@@ -418,6 +418,19 @@ function notBoundOnLan(ip) {
   check('进度单调不回退', back === 0, curve.join(','));
   check('进度最终到 100%', curve[curve.length - 1] === 100, String(curve[curve.length - 1]));
   check('分段数被记录（chunked>1 说明走了 map-reduce）', mj && mj.result.chunked > 1, 'chunked=' + (mj && mj.result.chunked));
+  /* 时间轴合并的不变量：去重、升序、超限时均匀抽样且必须留末段。
+     之前正是"取前 N 段"让 33 分钟视频的时间轴停在前 3 分钟 */
+  const many = [];
+  for (let i = 0; i <= 40; i++) many.push({ at: i * 60, heading: 'h' + i, text: 't' + i });
+  many.push({ at: 60, heading: '重复', text: '应被去掉' });
+  const merged = aiMod.mergeSections(many, 10);
+  check('时间轴合并不超上限且升序无重复',
+    merged.length <= 10 && merged.every((s, i, a) => i === 0 || a[i - 1].at < s.at), JSON.stringify(merged.map(s => s.at)));
+  check('时间轴保留全片末段（不是只取前 10 段）',
+    merged[merged.length - 1].at === 2400, '末段=' + merged[merged.length - 1].at);
+  check('时间轴起点仍在全片开头', merged[0].at === 0, String(merged[0].at));
+  check('段数不超过上限时原样保留', aiMod.mergeSections([{ at: 5 }, { at: 1 }], 10).map(s => s.at).join(',') === '1,5');
+  check('空输入不炸', aiMod.mergeSections([], 10).length === 0 && aiMod.mergeSections(null, 10).length === 0);
 
   console.log('\n[8.7] 日配额（上限=1）与 SSRF');
   srv.kill(); await sleep(500);

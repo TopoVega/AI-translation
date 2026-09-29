@@ -249,24 +249,39 @@ internal suspend fun generateMinutes(
     }
     if (partials.isEmpty()) throw AiError("分段小结全部失败，未能生成纪要")
     onProgress(parts.size, parts.size + 1, "正在合并成完整纪要…")
+    /* 与 ai.js 同步：digest 必须带上各段已解析出的真实时间戳，
+       否则合并阶段没有真值可抄，会把整片时间轴编成开头几分钟的均匀假象 */
     val digest = partials.joinToString("\n\n") { p ->
-        "【${p.title.ifEmpty { "片段" }}】${p.summary}\n" + p.points.joinToString("\n") { "· $it" }
+        "【${p.title.ifEmpty { "片段" }}】${p.summary}\n" + p.points.joinToString("\n") { "· $it" } +
+            "\n本段真实时间戳：\n" + p.sections.joinToString("\n") { "[${fmtTs(it.at)}] ${it.heading} ${it.text}" }
     }
     val (r2) = chat(
         cfg,
         listOf(
-            "system" to MINUTES_SYS,
+            "system" to (MINUTES_SYS + "sections 的 at 只能从上面各段已给出的时间戳里选，一个字都不要新编。"),
             "user" to ("下面是一部长视频的分段小结，请合并成一份完整、不重复的纪要：\n\n" + digest)
         ),
         maxTokens = 2400, wantJson = true
     )
     val minutes = normalizeMinutes(extractJSON(r2), durationSec)
         ?: throw AiError("合并阶段没有返回可解析的 JSON")
-    /* 分段小结里的时间戳未必落在最终结构里，合并后补一份局部要点兜底 */
-    return if (minutes.sections.isEmpty()) {
-        minutes.copy(sections = partials.filter { it.title.isNotEmpty() }
-            .map { AiSection(0, it.title, it.summary) })
-    } else minutes
+    /* 时间轴不让合并阶段重写：各段的 at 是从原文抄来的真值且天然覆盖全片。
+       实测 33 分钟视频里，各段交出 16 段真时间戳，"归纳"一次只剩 2 段。
+       合并阶段的用处是 title/summary/points/keywords 这些跨段信息。 */
+    return minutes.copy(sections = mergeSections(partials.flatMap { it.sections }, 10))
+}
+
+/* 各段时间轴合并：按 at 去重、升序，超上限时均匀抽样且必须保留末段。
+   与 ai.js 的 mergeSections 同规则——"取前 N 段"会让 33 分钟视频的时间轴停在前 3 分钟。 */
+internal fun mergeSections(list: List<AiSection>, cap: Int): List<AiSection> {
+    val uniq = list.sortedBy { it.at }.distinctBy { it.at }
+    if (cap <= 0 || uniq.size <= cap) return uniq
+    val step = Math.ceil(uniq.size.toDouble() / cap).toInt().coerceAtLeast(1)
+    val out = ArrayList<AiSection>()
+    var i = 0
+    while (i < uniq.size) { out.add(uniq[i]); i += step }
+    if (out.lastOrNull() !== uniq.last()) out.add(uniq.last())
+    return out.take(cap)
 }
 
 /* ============================ 问答（对应 ai.js:384-486） ============================ */

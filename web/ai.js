@@ -331,6 +331,20 @@ function chunkTranscript(text, maxChars) {
   return chunks.length ? chunks : [String(text).slice(0, maxChars)];
 }
 
+/* 各段小结的时间轴合并：按 at 去重、升序，超过 cap 时均匀抽样。
+   关键是"均匀"而不是"取前 N 段"——一条 33 分钟的视频如果取前 10 段，
+   时间轴就停在前 3 分钟，和模型编造出来的整齐假象一样没用。 */
+function mergeSections(list, cap) {
+  const sorted = (list || []).slice().sort((a, b) => a.at - b.at);
+  const seen = new Set();
+  const uniq = sorted.filter(s => { if (seen.has(s.at)) return false; seen.add(s.at); return true; });
+  if (!cap || uniq.length <= cap) return uniq;
+  const step = Math.ceil(uniq.length / cap);
+  const out = uniq.filter((_, i) => i % step === 0);
+  if (out[out.length - 1] !== uniq[uniq.length - 1]) out.push(uniq[uniq.length - 1]);  // 末段必须留
+  return out.slice(0, cap);
+}
+
 /* ============================ 纪要 ============================ */
 async function generateMinutes(cfg, input, onProgress) {
   const transcript = String(input.transcript || "").trim();
@@ -377,18 +391,11 @@ async function generateMinutes(cfg, input, onProgress) {
     ], { maxTokens: 2400, json: true });
     minutes = normalizeMinutes(extractJSON(r2.text), durationSec);
     if (!minutes) throw new AiError("合并阶段没有返回可解析的 JSON", 502);
-    /* 合并阶段仍可能自己编时间。拿"各段真值"当白名单校验：对不上就退回各段自己的
-       sections——那些是从原文真实时间戳解析出来的，宁可粗也别假。 */
-    const realAts = new Set(partials.flatMap(p => p.sections.map(s => s.at)));
-    const trusted = minutes.sections.filter(s => realAts.has(s.at));
-    if (trusted.length >= 2) {
-      minutes.sections = trusted;
-    } else {
-      const fromParts = partials.flatMap(p => p.sections);
-      minutes.sections = fromParts.length
-        ? fromParts.map(s => ({ at: s.at, heading: clip(s.heading, 80), text: clip(s.text, 600) })).sort((a, b) => a.at - b.at)
-        : partials.filter(p => p.title).map(p => ({ at: 0, heading: p.title, text: p.summary }));
-    }
+    /* 时间轴不再让合并阶段重写。实测：各段小结已经交出 16 段带真实时间戳的段落，
+       合并阶段"归纳"一次只剩 2 段——33 分钟的视频被压成 0:00 和 0:30。
+       各段的 at 是从原文抄来的真值，天然覆盖全片，拼起来比让模型再编一次可靠。
+       合并阶段的价值在 title/summary/points/keywords 这些跨段信息上。 */
+    minutes.sections = mergeSections(partials.flatMap(p => p.sections), 10);
   }
   const result = Object.assign({}, minutes, { chunked, model: cfg.model, promptVersion: PROMPT_VERSION, generatedAt: Date.now() });
   cacheSet(key, result);
@@ -545,5 +552,6 @@ async function testConnection() {
 module.exports = {
   AiError, config, status, saveConfig, testConnection, metric, chat, extractJSON, toSeconds, normalizeMinutes,
   generateMinutes, ask, isGlobalQuestion, recall, repairCites, cacheKey, cachedMinutes, chunkTranscript,
+  mergeSections,
   quotaGuard, quotaCommit, PROMPT_VERSION,
 };
