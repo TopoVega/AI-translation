@@ -369,21 +369,27 @@ function streamMedia(req, res, key) {
 function probeMeta(url, cargs) {
   cargs = cargs || [];
   return new Promise((resolve, reject) => {
-    const args = ytdlp.buildArgs(Object.assign({ mode: "probe", url, extraArgs: cargs }, ytdlpCommon()));
+    /* 标题走文件回读，不走 stdout——见 web/ytdlp.js 里那段 GBK 的说明 */
+    const printFile = path.join(os.tmpdir(), `ai-tingji-probe-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}.txt`);
+    const args = ytdlp.buildArgs(Object.assign({ mode: "probe", url, printFile, extraArgs: cargs }, ytdlpCommon()));
     const p = spawn(exe("yt-dlp"), args, { windowsHide: true });
-    let out = "", err = "";
-    p.stdout.on("data", d => out += d.toString("utf8"));
+    let err = "";
     p.stderr.on("data", d => err += d.toString("utf8"));
-    p.on("error", e => reject(new Error("无法启动 yt-dlp：" + e.message + "（请确认 tools/yt-dlp.exe 存在）")));
+    p.on("error", e => {
+      try { fs.unlinkSync(printFile); } catch (e2) {}
+      reject(new Error("无法启动 yt-dlp：" + e.message + "（请确认 tools/yt-dlp.exe 存在）"));
+    });
     p.on("close", code => {
-      if (code !== 0) {
+      let info = null;
+      try { info = ytdlp.parseProbeFile(fs.readFileSync(printFile, "utf8")); } catch (e) { info = null; }
+      try { fs.unlinkSync(printFile); } catch (e) {}
+      if (code !== 0 || !info || !info.id) {
         /* 归类而不是原样抛英文：用户看到 "timed out" 不知道该干什么，
            但"这台机器连不上该站点，去设置里填代理"是能行动的 */
         const c = ytdlp.classifyError(err, { hasProxy: !!currentProxy() });
         return reject(new Error(c.message));
       }
-      const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      resolve({ id: lines[0] || "", title: lines[1] || "", duration: parseFloat(lines[2]) || 0 });
+      resolve(info);
     });
   });
 }

@@ -550,6 +550,22 @@ function notBoundOnLan(ip) {
 
   console.log('\n[8.9] 下载代理与 yt-dlp 参数（YouTube 支持的地基）');
   const ytdlp = require(path.join(root, 'web', 'ytdlp.js'));
+  /* 标题乱码的根因：yt-dlp 往 stdout 写 GBK，Node 按 UTF-8 解出 U+FFFD。
+     改成 --print-to-file 落 UTF-8，所以解析函数得扛住 BOM 和标题里的换行 */
+  const pf = ytdlp.parseProbeFile("abc123\n【白TV】新手必看·自組電腦教學 2025~2027\n1967\n");
+  check('探测文件解析出正确的中文标题', pf.title === '【白TV】新手必看·自組電腦教學 2025~2027'
+    && pf.id === 'abc123' && pf.duration === 1967, JSON.stringify(pf));
+  const bom = ytdlp.parseProbeFile('x\n"含引号|和竖线的标题"\n42\n');
+  check('标题里的竖线不影响解析', bom.title === '"含引号|和竖线的标题"' && bom.duration === 42, JSON.stringify(bom));
+  const multi = ytdlp.parseProbeFile('x\n第一行\n第二行\n42\n');
+  check('标题含换行时归并回原样', multi.title === '第一行\n第二行' && multi.duration === 42, JSON.stringify(multi));
+  check('探测模式可切到写文件（不再走管道）', (() => {
+    const a = ytdlp.buildArgs({ mode: 'probe', url: 'u', printFile: '/tmp/p.txt' });
+    return a.includes('--print-to-file') && a[a.indexOf('--print-to-file') + 2] === '/tmp/p.txt';
+  })());
+  check('未给文件路径时仍退回 --print（不破坏既有调用）',
+    ytdlp.buildArgs({ mode: 'probe', url: 'u' }).includes('--print'));
+
   const dl = ytdlp.buildArgs({
     mode: 'download', url: 'https://youtu.be/x', outTpl: '/tmp/%(id)s.%(ext)s',
     ffmpegDir: '/tools', proxy: 'http://127.0.0.1:7890', nodePath: 'C:\\node\\node.exe',

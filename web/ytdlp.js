@@ -49,6 +49,12 @@ function runtimeArgs(nodePath) {
 }
 
 const PROBE_PRINT = ["--print", "%(id)s", "--print", "%(title)s", "--print", "%(duration)s"];
+/* 探测结果写文件而不是走管道：Windows 上 yt-dlp 往 stdout 写的是 GBK/cp936，
+   Node 按 UTF-8 解会得到一堆 U+FFFD（实测 41 字节里 16 个替换符），
+   且 PYTHONIOENCODING=utf-8 对它无效——那是它自己的控制台编码路径。
+   --print-to-file 落的是 UTF-8，与系统代码页无关。
+   用换行分隔，调用方按"首行=id、末行=时长、中间全部=标题"解析：标题里可能有 | 甚至换行。 */
+const PROBE_TEMPLATE = "%(id)s\n%(title)s\n%(duration)s";
 
 /* 清晰度上限：YouTube 会给到 4K/8K，抖音基本不会。手机看片不需要，
    而 4K 一条就是几个 GB，还会把转写前的抽音频拖成瓶颈。默认夹到 1080p。
@@ -82,7 +88,10 @@ function buildArgs(o) {
   common.push(...runtimeArgs(o.nodePath));
   if (o.cookiesArgs && o.cookiesArgs.length) common.push(...o.cookiesArgs);
   if (o.mode === "probe") {
-    return ["--simulate", "--no-warnings", ...PROBE_PRINT, ...common, ...(o.extraArgs || []), "--", o.url];
+    const out = ["--simulate", "--no-warnings"];
+    if (o.printFile) out.push("--print-to-file", PROBE_TEMPLATE, o.printFile);
+    else out.push(...PROBE_PRINT);
+    return [...out, ...common, ...(o.extraArgs || []), "--", o.url];
   }
   return [
     "--no-playlist",
@@ -146,6 +155,20 @@ const RULES = [
   },
 ];
 
+/* 解析 --print-to-file 写出的三行；标题可能含换行，所以首行是 id、末行是时长，
+   中间全部归标题，不能简单 split 取 [1]。 */
+function parseProbeFile(content) {
+  /* 用 charCode 剥 BOM，源码里不留裸 BOM 字符（ESLint 的 no-irregular-whitespace 会拦） */
+  let c = String(content || "");
+  if (c.charCodeAt(0) === 0xFEFF) c = c.slice(1);
+  const lines = c.split(/\r?\n/);
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  if (lines.length < 2) return { id: "", title: "", duration: 0 };
+  const id = lines[0].trim();
+  const duration = parseFloat(lines[lines.length - 1]) || 0;
+  return { id, title: lines.slice(1, -1).join("\n").trim(), duration };
+}
+
 function classifyError(raw, ctx) {
   const text = String(raw || "");
   ctx = ctx || {};
@@ -156,4 +179,4 @@ function classifyError(raw, ctx) {
   return { kind: "unknown", message: "下载失败：" + last, raw: last.slice(0, 300) };
 }
 
-module.exports = { readProxy, saveProxy, maskProxy, runtimeArgs, extractorArgs, buildArgs, classifyError };
+module.exports = { readProxy, saveProxy, maskProxy, runtimeArgs, extractorArgs, buildArgs, parseProbeFile, classifyError };
