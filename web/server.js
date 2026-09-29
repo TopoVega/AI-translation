@@ -554,25 +554,11 @@ async function transcribeWav(cfg, wavPath) {
   if (!r.ok) throw new Error(json.error?.message || json.message || json.raw || ("HTTP " + r.status));
   return json;
 }
-/* ---------- 转写进度：真实锚点 + 段内按耗时插值 ----------
-   一段 180 秒音频实测要跑 34~44 秒，只在段尾更新 percent 的话，
-   手机和电脑上的进度条就是几十秒才动一下；短视频 total=1 时更是从 2% 直接跳 100%。
-   所以 percent 改为「读取时计算」：锚点必须对应真实完成的阶段，锚点之间按已耗时
-   相对该段历史均值插值，并封顶 0.92，宁可慢慢爬也不提前谎报某段已完成。 */
-const PCT = {
-  queued: 2,
-  audio: 3, audioSpan: 9, audioExpectMs: 20000,   /* 提取音轨 3% → 12% */
-  seg: 12, segEnd: 96,                            /* 分段转写 12% → 96% */
-  /* 实测 MOSS 在 RTX 4060 上约 0.19~0.24 倍实时（180 秒音频跑 34~44 秒），
-     取 220 毫秒/音频秒 作为没有历史时的估计；跑过几段之后改用本任务的实测均值。 */
-  segRateMsPerSec: 220,
-};
-function segEstimateMs(job) {
-  const rate = job.segRateMsPerSec || PCT.segRateMsPerSec;
-  return Math.max(1000, rate * (job.segSec || JOB_SEG_SEC));
-}
-/* 实测速率跨任务、跨重启保留：否则服务一重启就"失忆"，
-   每个任务的第一段都按默认值估歪一次（机器慢的时候尤其明显）。 */
+/* ---------- 转写进度：骨架按已完成段数，段内只用本任务实测值平滑 ----------
+   算术本身挪到 web/progress.js，好让冒烟测试能直接断言"第一段不许超前"
+   "封顶不得越过下一段锚点"这类不变量，而不是靠跑一次真转写肉眼看曲线。 */
+const { PCT, jobPercent, liveStage } = require("./progress");
+/* 实测速率跨任务、跨重启保留：新任务的第一段仍按最近的历史速率给个粗估计。 */
 let segRateHistory = Number(ai.metric("segRateMsPerSec")) || 0;
 function setJobPhase(job, phase, stage) {
   job.phase = phase;
@@ -582,22 +568,8 @@ function setJobPhase(job, phase, stage) {
   /* 段内时钟单独一个字段：重试和「段刚完成、下一段还没开始」都不该让进度倒退 */
   if (phase === "segment") { job.percent = PCT.seg; job.segStartedAt = Date.now(); }
 }
-function jobPercent(job) {
-  if (job.status === "done") return 100;
-  if (job.status === "error") return job.percent;   /* 停在最后一个真实锚点，不谎报 */
-  const elapsed = Date.now() - (job.phaseStartedAt || Date.now());
-  if (job.phase === "queued") return PCT.queued;
-  if (job.phase === "audio") {
-    return Math.floor(PCT.audio + PCT.audioSpan * Math.min(0.92, elapsed / PCT.audioExpectMs));
-  }
-  if (job.phase === "segment" && job.total > 0) {
-    const within = job.segStartedAt
-      ? Math.min(0.92, (Date.now() - job.segStartedAt) / segEstimateMs(job)) : 0;
-    const prog = Math.min(0.999, (job.done + within) / job.total);
-    return PCT.seg + Math.floor((PCT.segEnd - PCT.seg) * prog);
-  }
-  return job.percent;
-}
+/* 第一段没有任何实测速率，进度条会停着不动几分钟——那就让文案自己说话。
+   三端显示的都是 stage 字段，所以在这里补就够了，不用改任何界面。 */
 /* 分段转写时模型每段都返回"本段内从 0 开始"的相对时间戳。下面拼 segments 加了
    i*JOB_SEG_SEC 偏移，但拼 text 早期漏了，于是 3 分钟以上的视频里 result.text 会出现
    多次时间戳回退——末句"我们下个视频见"标着 149 秒，AI 纪要的时间轴只能跟着错。
@@ -642,6 +614,8 @@ async function runTranscribeJob(job, inputFile, cfg) {
       if (!j) throw lastErr || new Error("转写失败");
       const rate = (Date.now() - segT0) / job.segSec;
       job.segRateMsPerSec = job.segRateMsPerSec ? Math.round(job.segRateMsPerSec * 0.6 + rate * 0.4) : Math.round(rate);
+      /* 记下这一段的真实墙钟耗时：段内平滑只认这个，不认跨任务的历史值 */
+      (job.segTimes || (job.segTimes = [])).push(Date.now() - segT0);
       segRateHistory = job.segRateMsPerSec;
       ai.metric("segRateMsPerSec", segRateHistory);
       textAll += offsetTsText(j.text || "", i * JOB_SEG_SEC) + (j.text ? "\n" : "");
@@ -1120,7 +1094,7 @@ const server = http.createServer(async (req, res) => {
     const pos = queuePosition(job.id);
     return sendJSON(res, 200, {
       status: job.status,
-      stage: pos ? `排队中（前面还有 ${pos} 个任务）` : job.stage,
+      stage: pos ? `排队中（前面还有 ${pos} 个任务）` : liveStage(job),
       queued: pos > 0,
       phase: pos ? "queued" : job.phase,
       percent: pos ? PCT.queued : jobPercent(job),

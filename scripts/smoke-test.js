@@ -266,6 +266,53 @@ function notBoundOnLan(ip) {
 
   /* ================= AI 内核 ================= */
   const aiMod = require(path.join(root, 'web', 'ai.js'));
+  console.log('\n[6.9] 转写进度算术（进度不许说谎）');
+  const pg = require(path.join(root, 'web', 'progress.js'));
+  const T0 = 1000000;
+  const segJob = (done, total, segTimes, elapsedMs) => ({
+    status: 'running', phase: 'segment', percent: pg.PCT.seg,
+    segStartedAt: T0, done, total, segTimes, phaseStartedAt: T0,
+  });
+  /* 这就是那条 33 分钟视频踩过的坑：历史速率 220 毫秒/音频秒，实测要 840，
+     旧实现第一段就冲到 19% 然后封顶冻住五分钟 */
+  const firstSeg = segJob(0, 11, [], 5 * 60 * 1000);
+  check('第一段没有实测值时进度不得超前锚点',
+    pg.jobPercent(firstSeg, T0 + 5 * 60 * 1000) === pg.PCT.seg,
+    String(pg.jobPercent(firstSeg, T0 + 5 * 60 * 1000)));
+  check('段内封顶不得越过下一段锚点', (() => {
+    const j = segJob(3, 10, [40000, 41000, 39000], 10 * 60 * 1000);   // 远超单段实测耗时
+    const p = pg.jobPercent(j, T0 + 10 * 60 * 1000);
+    const nextAnchor = pg.PCT.seg + Math.floor((pg.PCT.segEnd - pg.PCT.seg) * 4 / 10);
+    return p < nextAnchor;
+  })());
+  check('段数推进时进度单调上升且末段收敛到 segEnd', (() => {
+    const ts = [40000, 40000, 40000];
+    let prev = -1;
+    for (let d = 0; d <= 6; d++) {
+      const p = pg.jobPercent(segJob(d, 6, ts.slice(0, Math.min(d, 3)), 0), T0);
+      if (p < prev) return false;
+      prev = p;
+    }
+    return prev === pg.PCT.seg + Math.floor((pg.PCT.segEnd - pg.PCT.seg) * 0.999);
+  })());
+  check('完成即 100，失败停在真实锚点而不是写 100', (() => {
+    const ok = pg.jobPercent({ status: 'done', phase: 'done', percent: 55 }, T0) === 100;
+    const bad = pg.jobPercent({ status: 'error', phase: 'segment', percent: pg.PCT.seg, total: 0 }, T0) === pg.PCT.seg;
+    return ok && bad;
+  })());
+  check('阶段文案：无实测时只报已用时间，不编 ETA', (() => {
+    const s = pg.liveStage(segJob(0, 11, [], 3 * 60 * 1000), T0 + 3 * 60 * 1000);
+    return s.includes('本段已 3 分') && !s.includes('约需');
+  })());
+  check('阶段文案：有实测后给出本任务的段均预估', (() => {
+    const s = pg.liveStage(segJob(2, 11, [600000], 60 * 1000), T0 + 60 * 1000);
+    return /约需 10 分 00 秒/.test(s);
+  })());
+  check('单段视频（total=1）也不会从 12% 直接跳 96%', (() => {
+    const mid = pg.jobPercent(segJob(0, 1, [40000], 20000), T0 + 20000);
+    return mid > pg.PCT.seg && mid < pg.PCT.segEnd;
+  })());
+
   console.log('\n[7] AI 内核纯函数（解析实测踩过的坑）');
   const fenced = aiMod.extractJSON('```json\n{"title":"甲","points":["a","b"]}\n```');
   check('剥掉 markdown 围栏后能解析（模型不听"不要代码块"）', !!fenced && fenced.title === '甲', JSON.stringify(fenced));
