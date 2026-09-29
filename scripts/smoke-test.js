@@ -503,6 +503,17 @@ function notBoundOnLan(ip) {
     const a = ytdlp.buildArgs({ mode: 'probe', url: 'u', proxy: 'http://p:1' });
     return a.includes('--simulate') && !a.includes('--merge-output-format');
   })());
+  /* 实测踩过：web 客户端能解析元信息，一到下载就 403（缺 PO token）。
+     回退链是这条链能跑起来的前提，所以钉住它，别让"优化"顺手删掉 */
+  check('YouTube 播放器客户端带回退链（403 的成因）', (() => {
+    const a = ytdlp.buildArgs({ mode: 'download', url: 'u', outTpl: 't', ffmpegDir: 'f' });
+    const i = a.indexOf('--extractor-args');
+    return i >= 0 && /youtube:player_client=default,android/.test(a[i + 1]);
+  })());
+  check('清晰度上限进选择器（默认 1080p）', (() => {
+    const a = ytdlp.buildArgs({ mode: 'download', url: 'u', outTpl: 't', ffmpegDir: 'f' });
+    return a[a.indexOf('-f') + 1].includes('height<=1080');
+  })());
 
   /* 报错归类：用户看得懂的中文，而不是 "timed out" */
   const cls = t => ytdlp.classifyError(t, { hasProxy: false });
@@ -511,6 +522,10 @@ function notBoundOnLan(ip) {
     cls('Connection to www.youtube.com timed out.').message.slice(0, 40));
   check('风控类单独可辨（换出口或配 Cookie）',
     cls('Sign in to confirm you\'re not a bot').kind === 'bot', cls('Sign in to confirm you\'re not a bot').kind);
+  /* 实测原文是 "HTTP Error 403: Forbidden"（带冒号），只写 "403 forbidden" 会漏 */
+  check('媒体流 403 归到风控而不是 unknown',
+    cls('ERROR: unable to download video data: HTTP Error 403: Forbidden').kind === 'bot',
+    cls('ERROR: unable to download video data: HTTP Error 403: Forbidden').kind);
   check('私密/年龄限制归到需要登录', cls('Private video').kind === 'login');
   check('需要 Cookie 的旧文案仍归到 cookies', cls('account: Cookies are required').kind === 'cookies');
   check('格式不可用与不支持的链接分别成类',

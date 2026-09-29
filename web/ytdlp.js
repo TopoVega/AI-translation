@@ -55,9 +55,19 @@ const PROBE_PRINT = ["--print", "%(id)s", "--print", "%(title)s", "--print", "%(
 const MAX_H = Number(process.env.AI_TINGJI_MAX_HEIGHT) || 1080;
 const FORMAT = `bv*[height<=${MAX_H}][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*[height<=${MAX_H}]/b`;
 
+/* YouTube 的媒体 URL 现在要求 PO token：默认 web 客户端拿不到 token 时，
+   元信息能解析、一到下载就 HTTP 403。android 客户端不要求 token。
+   用回退链而不是写死 android——web 客户端能通时画质更好，
+   且这条 extractor-args 只对 YouTube 生效，抖音等站点完全不受影响。
+   实测：vtR7cgYATdk 用 default 在 6% 处 403，加这条后正常下载。 */
+const PLAYER_CLIENTS = process.env.AI_TINGJI_YT_CLIENTS || "default,android";
+function extractorArgs() {
+  return ["--extractor-args", "youtube:player_client=" + PLAYER_CLIENTS];
+}
+
 function buildArgs(o) {
   const proxy = (o.proxy || "").trim();
-  const common = [];
+  const common = [...extractorArgs()];
   if (proxy) common.push("--proxy", proxy);
   common.push(...runtimeArgs(o.nodePath));
   if (o.cookiesArgs && o.cookiesArgs.length) common.push(...o.cookiesArgs);
@@ -85,7 +95,9 @@ function buildArgs(o) {
 const RULES = [
   {
     kind: "bot",
-    test: /sign in to confirm|not a bot|captcha|prove you'?re? (a )?human|403 forbidden/i,
+    /* 实测踩过：媒体流被拒时 yt-dlp 回的是 "HTTP Error 403: Forbidden"（带冒号），
+       只写 "403 forbidden" 匹配不到，会掉进 unknown 让用户看到一行英文 */
+    test: /sign in to confirm|not a bot|captcha|prove you'?re? (a )?human|403[: ]*(forbidden|denied)|po token/i,
     fix: has => "被站点风控了（要求登录或验证身份）。" + (has
       ? "当前已走代理，多半是这个出口 IP 被标记：换个代理节点，或配合浏览器 Cookie 再试。"
       : "试试在设置里配置下载代理换个出口 IP，或导出浏览器 Cookie 放到项目根目录 cookies.txt。"),
@@ -134,4 +146,4 @@ function classifyError(raw, ctx) {
   return { kind: "unknown", message: "下载失败：" + last, raw: last.slice(0, 300) };
 }
 
-module.exports = { readProxy, saveProxy, maskProxy, runtimeArgs, buildArgs, classifyError };
+module.exports = { readProxy, saveProxy, maskProxy, runtimeArgs, extractorArgs, buildArgs, classifyError };
