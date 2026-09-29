@@ -11,7 +11,7 @@
  *   5. /api/transcribe 的 baseURL 校验（协议 + SSRF：内网/元数据/CGNAT 拒绝、302 不跟随、白名单逃生阀）
  *   6. 上传 + 转写任务全链路（含串行排队）
  */
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const os = require('os');
 const net = require('net');
 const path = require('path');
@@ -657,6 +657,35 @@ function notBoundOnLan(ip) {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proxy: '' }),
   });
   check('传空即清除并回到直连', (await cleared.json()).configured === false);
+
+  console.log('\n[12] 应用根解析（打包后不能去只读的 asar 里找配置）');
+  /* exe 版一度显示"未配置"：__dirname 落在 app.asar 内，
+     拼出来的 Key 路径永远不存在，用户却看不出任何异常。 */
+  const paths = require(path.join(root, 'web', 'paths.js'));
+  check('开发态应用根就是项目根', paths.appRoot() === root && !paths.appRoot().includes('app.asar'), paths.appRoot());
+  check('可写回退目录真的存在', fs.existsSync(paths.writableFallback()), paths.writableFallback());
+  const asarFix = path.join(os.tmpdir(), `aitj-asar-${PORT}`);
+  const asarProj = path.join(asarFix, 'proj');
+  const asarDir = path.join(asarFix, 'app.asar', 'web');
+  const asarRes = path.join(asarProj, 'dist', 'win-unpacked', 'resources');
+  fs.mkdirSync(path.join(asarProj, 'tools'), { recursive: true });
+  fs.mkdirSync(asarRes, { recursive: true });
+  fs.mkdirSync(asarDir, { recursive: true });
+  fs.copyFileSync(path.join(root, 'web', 'paths.js'), path.join(asarDir, 'paths.js'));
+  const evalRoot = (resourcesPath) => execFileSync(process.execPath, ['-e',
+    `process.resourcesPath=${JSON.stringify(resourcesPath)};` +
+    `process.stdout.write(require(${JSON.stringify(path.join(asarDir, 'paths.js'))}).appRoot());`,
+  ], { encoding: 'utf8' });
+  check('打包后从 resources 向上认到项目根', evalRoot(asarRes) === asarProj, evalRoot(asarRes));
+  const orphan = execFileSync(process.execPath, ['-e',
+    `process.resourcesPath=${JSON.stringify(path.join(asarFix, 'bare', 'resources'))};` +
+    `process.stdout.write(require(${JSON.stringify(path.join(asarDir, 'paths.js'))}).appRoot());`,
+  ], { encoding: 'utf8' });
+  /* 不断言具体落点：没有源码树时按机器情况可能撞上别的根，
+     但只要保证绝不返回 asar 内的只读路径、且目录真实可建即可。 */
+  check('找不到源码树时也不返回 asar 内的只读路径',
+    !/app\.asar/.test(orphan) && fs.existsSync(orphan), orphan);
+  fs.rmSync(asarFix, { recursive: true, force: true });
 
   srv.kill(); llmSrv.close();
   console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

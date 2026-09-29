@@ -8,6 +8,7 @@
   "scripts": {
     "start": "electron .",
     "dist": "chcp 65001 >nul && node scripts/build.js",
+    "dist:slim": "chcp 65001 >nul && node scripts/build.js --slim",
     "dist:full": "chcp 65001 >nul && node scripts/build.js --bundle-venv",
     "lint": "eslint web/app.js web/server.js web/sw.js web/gen-icons.js electron",
     "test": "node scripts/smoke-test.js"

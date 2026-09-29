@@ -18,6 +18,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { guardProxyURL, redirectBlocked } = require("./net-guard");
+const { appRoot } = require("./paths");
 
 /* v2：v1 期间 result.text 的分段时间戳没平移到全片绝对时间，
    且长视频时间轴被合并阶段压成开头几分钟——那批缓存内容是错的，
@@ -32,7 +33,9 @@ class AiError extends Error {
 }
 
 /* ============================ 配置 ============================ */
-function rootDir() { return path.join(__dirname, ".."); }
+/* 打包后 __dirname 落在只读的 app.asar 里，直接拼 "../.llm-config.json"
+   会永远读不到项目根的真 Key —— exe 版一度显示"未配置"就是这个原因。 */
+function rootDir() { return appRoot(); }
 /* 这两个路径可被环境变量改写：冒烟测试必须能指向不存在的路径，
    否则它会读到开发者本机的真 Key、拿真实账号花钱。 */
 function configFile() { return process.env.AI_TINGJI_LLM_CONFIG || path.join(rootDir(), ".llm-config.json"); }

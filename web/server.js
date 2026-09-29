@@ -15,6 +15,7 @@ const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 const { guardProxyURL, redirectBlocked } = require("./net-guard");
+const { appRoot, writableFallback } = require("./paths");
 const ai = require("./ai");
 const ytdlp = require("./ytdlp");
 
@@ -201,15 +202,28 @@ function getToolsDir() {
   if (process.resourcesPath) cands.push(path.join(process.resourcesPath, "tools"));
   // 开发 / node 独立运行：tools/ 在 web 的上一级
   cands.push(path.join(__dirname, "..", "tools"));
+  /* 瘦身版（dist:slim）不带 tools，产物里根本没有 resources/tools。
+     这时从 resourcesPath 一路向上找项目根——打包后的 exe 放在
+     <项目根>/dist/win-unpacked 时，向上几层就能撞上源码树里的 tools/。
+     与 electron/main.js 的 getRoot() 同一思路，否则瘦身版会静默找不到 ffmpeg。 */
+  if (process.resourcesPath) {
+    let dir = process.resourcesPath;
+    for (let i = 0; i < 8; i++) {
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      cands.push(path.join(parent, "tools"));
+      dir = parent;
+    }
+  }
   for (const c of cands) if (toolsExist(c)) return c;
-  return cands[cands.length - 1];
+  return path.join(appRoot(), "tools");
 }
 
 /* ---------- cookies.txt（抖音等需要 cookies 的站点用；Netscape 格式） ---------- */
 function cookiesPath() {
   const cands = [];
   if (process.env.AI_TINGJI_COOKIES) cands.push(process.env.AI_TINGJI_COOKIES);
-  cands.push(path.join(__dirname, "..", "cookies.txt"));   // 项目根目录
+  cands.push(path.join(appRoot(), "cookies.txt"));   // 项目根目录
   cands.push(path.join(getToolsDir(), "cookies.txt"));      // tools 目录
   for (const c of cands) if (c && fs.existsSync(c)) return c;
   return null;
@@ -222,7 +236,7 @@ function cookieArgs() {
 /* ---------- 下载代理（YouTube 等境外站点用） ----------
    地址可能带账号密码，所以落在被 gitignore 的文件里，且日志与状态回显一律走 maskProxy。
    测试时可用 AI_TINGJI_YTDLP_PROXY 指向别处，避免冒烟测试碰到开发机真配置。 */
-const PROXY_FILE = process.env.AI_TINGJI_YTDLP_PROXY_FILE || path.join(__dirname, "..", ".ytdlp-proxy.txt");
+const PROXY_FILE = process.env.AI_TINGJI_YTDLP_PROXY_FILE || path.join(appRoot(), ".ytdlp-proxy.txt");
 function currentProxy() {
   return ytdlp.readProxy(process.env.AI_TINGJI_YTDLP_PROXY, PROXY_FILE);
 }
@@ -236,13 +250,7 @@ function ytdlpCommon() {
 /* 状态文件位置：打包后代码位于只读的 app.asar 内，必须落到用户可写目录，否则写入静默失败 */
 const WATCH_FILE = (function () {
   if (process.env.AI_TINGJI_WATCH_FILE) return process.env.AI_TINGJI_WATCH_FILE;
-  if (process.resourcesPath && __dirname.includes("app.asar")) {
-    let base;
-    if (process.platform === "win32") base = process.env.APPDATA || os.tmpdir();
-    else if (process.platform === "darwin") base = path.join(os.homedir(), "Library", "Application Support");
-    else base = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
-    return path.join(base, "ai-translation", "watch.json");
-  }
+  if (process.resourcesPath && __dirname.includes("app.asar")) return path.join(writableFallback(), "watch.json");
   return path.join(__dirname, "watch.json");
 })();
 let WATCH = { enabled: false, dir: "", since: 0, ingested: [] };

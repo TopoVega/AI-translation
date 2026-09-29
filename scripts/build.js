@@ -14,10 +14,14 @@ const path = require('path');
 
 const root = path.join(__dirname, '..');
 const bundleVenv = process.argv.includes('--bundle-venv') || !!process.env.AI_TINGJI_BUNDLE_VENV;
+/* 瘦身版：既不塞 tools 也不塞 model 权重（产物 ~180MB，几十秒构完）。
+   代价是只能在"源码树还在的这台机器"上跑——运行时会从 exe 往上找到项目根，
+   用里面的 tools/ 与 model/。分发到别的机器请用 npm run dist。 */
+const slim = process.argv.includes('--slim') || !!process.env.AI_TINGJI_SLIM;
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
-const extraResources = [
+const extraResources = slim ? [] : [
   { from: 'tools', to: 'tools', filter: ['**/*.exe'] },
   {
     from: 'model',
@@ -46,8 +50,13 @@ const cfgPath = path.join(root, 'electron-builder.generated.json');
 fs.writeFileSync(cfgPath, JSON.stringify(pkg.build, null, 2), 'utf8');
 
 console.log('[*] 构建目标：win x64（dir）');
-console.log('[*] 附带资源：tools + model' + (bundleVenv ? ' + .venv（全量，体积较大）' : ''));
-if (!bundleVenv) {
+if (slim) {
+  console.log('[*] 瘦身版：不附带 tools / model，运行时从源码树向上找。');
+  console.log('    只适用于本机；要分发到别的机器请改用 npm run dist');
+} else {
+  console.log('[*] 附带资源：tools + model' + (bundleVenv ? ' + .venv（全量，体积较大）' : ''));
+}
+if (!bundleVenv && !slim) {
   console.log('[*] 提示：本产物不含 Python 环境，运行时需 .venv 或设置 AI_TINGJI_PYTHON；');
   console.log('    需要完全自包含请执行 npm run dist:full');
 }
