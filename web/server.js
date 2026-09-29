@@ -496,7 +496,14 @@ function resolveMedia(m) {
   let k = String(m);
   if (k.startsWith("/media/")) k = k.slice("/media/".length).split("?")[0];
   try { k = decodeURIComponent(k); } catch (e) {}
-  return MEDIA[k] || null;
+  if (MEDIA[k]) return MEDIA[k];
+  /* 登记表是内存的，服务一重启就清空：手机上老记录点「重试转写」会报"媒体不存在"，
+     而同一文件用 /media/<文件名> 播放却是通的（streamMedia 有这条兜底）。
+     两边口径对齐，暴露面没有扩大——播放本来就能按文件名取下载目录里的文件。
+     仍然只认 basename、仍然要求落在 DL_DIR 内，不给 ../ 留口子。 */
+  const guess = path.join(DL_DIR, path.basename(k));
+  if (guess.startsWith(DL_DIR) && fs.existsSync(guess)) return guess;
+  return null;
 }
 function runBin(bin, args) {
   return new Promise((resolve, reject) => {

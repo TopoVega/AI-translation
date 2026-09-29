@@ -574,6 +574,17 @@ function notBoundOnLan(ip) {
     const a = ytdlp.buildArgs({ mode: 'download', url: 'u', outTpl: 't', ffmpegDir: 'f' });
     return a[a.indexOf('-f') + 1].includes('height<=1080');
   })());
+  /* 实测两条 YouTube 视频原本首推 AV1（399），改成优先 avc1 后选中 299/137。
+     老手机没 AV1 硬解就是黑屏，"看视频"的应用里打不开比体积大更糟 */
+  check('编码按「清晰且兼容 → 清晰 → 兼容 → 任意」四级排序', (() => {
+    const f = ytdlp.buildArgs({ mode: 'download', url: 'u', outTpl: 't', ffmpegDir: 'f' });
+    const sel = f[f.indexOf('-f') + 1];
+    /* 不能按 '/' 切档：yt-dlp 的 "bv*+ba/b" 本身就含斜杠（合并流 或 单流） */
+    const t1 = sel.indexOf('bv*[height<=1080][height>=720][vcodec^=avc1]');
+    const t2 = sel.indexOf('bv*[height<=1080][height>=720]+ba');
+    const t3 = sel.indexOf('bv*[height<=1080][vcodec^=avc1]+ba');
+    return t1 === 0 && t2 > t1 && t3 > t2 && sel.endsWith('bv*[height<=1080]+ba/b');
+  })());
 
   /* 报错归类：用户看得懂的中文，而不是 "timed out" */
   const cls = t => ytdlp.classifyError(t, { hasProxy: false });

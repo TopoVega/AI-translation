@@ -51,9 +51,19 @@ function runtimeArgs(nodePath) {
 const PROBE_PRINT = ["--print", "%(id)s", "--print", "%(title)s", "--print", "%(duration)s"];
 
 /* 清晰度上限：YouTube 会给到 4K/8K，抖音基本不会。手机看片不需要，
-   而 4K 一条就是几个 GB，还会把转写前的抽音频拖成瓶颈。默认夹到 1080p。 */
+   而 4K 一条就是几个 GB，还会把转写前的抽音频拖成瓶颈。默认夹到 1080p。
+   编码优先 H.264(avc1)——YouTube 1080p 常首推 AV1，而 AV1 硬解只在较新的手机 SoC 上有，
+   "看视频"的应用里打不开比体积大更糟。
+   四级排序是实测逼出来的：无条件优先 H.264 时，me at the zoo（最高只有 240p）
+   会为了 H.264 放弃别的编码；而只认"≥720p 的 H.264"又会放走 240p 的 H.264 去选 240p 的 AV1
+   ——兼容性变差、清晰度一点收益都没有。所以：清晰且兼容 → 清晰 → 兼容 → 任意。 */
 const MAX_H = Number(process.env.AI_TINGJI_MAX_HEIGHT) || 1080;
-const FORMAT = `bv*[height<=${MAX_H}][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*[height<=${MAX_H}]/b`;
+const FORMAT = [
+  `bv*[height<=${MAX_H}][height>=720][vcodec^=avc1]+ba[ext=m4a]`,   // 又清晰又好解
+  `bv*[height<=${MAX_H}][height>=720]+ba[ext=m4a]`,                 // 清晰度优先
+  `bv*[height<=${MAX_H}][vcodec^=avc1]+ba[ext=m4a]`,                // 退而求兼容
+  `bv*[height<=${MAX_H}]+ba/b`,                                     // 有什么给什么
+].join("/");
 
 /* YouTube 的媒体 URL 现在要求 PO token：默认 web 客户端拿不到 token 时，
    元信息能解析、一到下载就 HTTP 403。android 客户端不要求 token。
