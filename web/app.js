@@ -1364,6 +1364,7 @@ function openSettings(){
   loadLanInfo();
   loadWatchConfig();
   loadAiSettings();
+  loadDlProxy();
   refreshStoreUsage();
   $("maskSet").classList.remove("hidden");
 }
@@ -1422,6 +1423,44 @@ async function loadAiSettings(){
   if(hint) hint.innerHTML = st.envOverridden
     ? "⚠ 检测到环境变量已设置大模型地址或 Key，环境变量优先于这里保存的内容。"
     : "保存后即刻生效，无需重启。Key 只写进电脑本机的 <code>.llm-config.json</code>（已被 git 忽略），不会下发到手机。";
+}
+/* ---------- 下载代理 ----------
+   服务端只回掩码后的地址（代理 URL 可能带账号密码），所以这里不回显原文，
+   输入框留空表示"不改动"，与 API Key 同一套习惯。 */
+async function loadDlProxy(){
+  if(!$("proxyCfgRow")) return;
+  try {
+    const j = await (await fetch(apiUrl("/api/ytdlp/proxy"), { headers: apiHeaders() })).json();
+    const t = $("dlProxyText");
+    if(t) t.textContent = j.configured
+      ? ("当前：" + j.display + (j.fromEnv ? "（来自环境变量，优先于这里保存的值）" : ""))
+      : "未配置（直连）";
+  } catch(e){ /* 设置页读不到代理状态不该拦住其他设置 */ }
+}
+async function saveDlProxy(){
+  const v = $("dlProxy").value.trim();
+  const t = $("dlProxyText");
+  if(!v){ if(t) t.textContent = "请输入地址，或用「清除」回到直连"; return; }
+  try {
+    const r = await fetch(apiUrl("/api/ytdlp/proxy"), {
+      method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ proxy: v }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
+    $("dlProxy").value = "";
+    if(t) t.textContent = "已保存：" + j.display;
+  } catch(e){ if(t) t.textContent = "保存失败：" + e.message; }
+}
+async function clearDlProxy(){
+  const t = $("dlProxyText");
+  try {
+    const r = await fetch(apiUrl("/api/ytdlp/proxy"), {
+      method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }), body: JSON.stringify({ proxy: "" }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error(j.error || ("HTTP "+r.status));
+    if(t) t.textContent = "已清除，回到直连";
+  } catch(e){ if(t) t.textContent = "清除失败：" + e.message; }
 }
 async function saveAiConfig(){
   const body = { base: $("aiBase").value.trim(), model: $("aiModel").value.trim(), key: $("aiKey").value.trim() };

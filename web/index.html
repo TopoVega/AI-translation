@@ -649,6 +649,18 @@
         </div>
         <div id="aiHint" style="font-size:12px;color:#9aa0a8;margin-top:8px;line-height:1.7"></div>
       </div>
+      <div class="cfg-row" id="proxyCfgRow">
+        <label>下载代理（看 YouTube 等境外站点时用，只在电脑本机保存）</label>
+        <input id="dlProxy" placeholder="例 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off">
+        <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn-record" style="height:34px;padding:0 18px;font-size:13px;width:auto" onclick="saveDlProxy()">保存代理</button>
+          <button class="btn-cancel" style="height:34px;padding:0 18px;font-size:13px;width:auto" onclick="clearDlProxy()">清除</button>
+          <span id="dlProxyText" style="font-size:12px;color:#5b6169"></span>
+        </div>
+        <div style="font-size:12px;color:#9aa0a8;margin-top:8px;line-height:1.7">
+          只作用于 yt-dlp 抓取，不影响本机其他程序；留空即直连。地址里若带账号密码，界面与日志都只会显示掩码后的主机端口。
+        </div>
+      </div>
       <div class="cfg-row">
         <label>代理访问令牌（仅局域网 / 远程访问时需要）</label>
         <input id="cfgProxyToken" type="password" placeholder="本机使用留空即可">

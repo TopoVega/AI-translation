@@ -32,6 +32,8 @@ model/moss_server.log
 .lan-token.txt
 # 大模型 API Key：只驻留本机，绝不下发手机、绝不入库
 .llm-config.json
+# 下载代理地址（可能带账号密码），同样只驻留本机
+.ytdlp-proxy.txt
 # AI 结果缓存与用量计数（含转写文本摘要，不入库）
 .ai-state.json
 

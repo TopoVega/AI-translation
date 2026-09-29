@@ -16,6 +16,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const { guardProxyURL, redirectBlocked } = require("./net-guard");
 const ai = require("./ai");
+const ytdlp = require("./ytdlp");
 
 const PORT = process.env.PORT || 3210;
 /* 只监听回环地址：禁止局域网 / 公网直连本服务（此前默认绑定 0.0.0.0，属于配置失误） */
@@ -218,6 +219,19 @@ function cookieArgs() {
   return p ? ["--cookies", p] : [];
 }
 
+/* ---------- 下载代理（YouTube 等境外站点用） ----------
+   地址可能带账号密码，所以落在被 gitignore 的文件里，且日志与状态回显一律走 maskProxy。
+   测试时可用 AI_TINGJI_YTDLP_PROXY 指向别处，避免冒烟测试碰到开发机真配置。 */
+const PROXY_FILE = process.env.AI_TINGJI_YTDLP_PROXY_FILE || path.join(__dirname, "..", ".ytdlp-proxy.txt");
+function currentProxy() {
+  return ytdlp.readProxy(process.env.AI_TINGJI_YTDLP_PROXY, PROXY_FILE);
+}
+/* 传给 yt-dlp 的公共参数：代理 + JS 运行时。
+   本服务就跑在 node 上，process.execPath 即现成的运行时，不必额外探测或要求用户装东西。 */
+function ytdlpCommon() {
+  return { proxy: currentProxy(), nodePath: process.execPath };
+}
+
 /* ---------- 下载目录监听：自动接入浏览器下载插件（如"抖音下载大师"）产出的视频 ---------- */
 /* 状态文件位置：打包后代码位于只读的 app.asar 内，必须落到用户可写目录，否则写入静默失败 */
 const WATCH_FILE = (function () {
@@ -355,7 +369,7 @@ function streamMedia(req, res, key) {
 function probeMeta(url, cargs) {
   cargs = cargs || [];
   return new Promise((resolve, reject) => {
-    const args = ["--simulate", "--no-warnings", "--print", "%(id)s", "--print", "%(title)s", "--print", "%(duration)s", ...cargs, "--", url];
+    const args = ytdlp.buildArgs(Object.assign({ mode: "probe", url, extraArgs: cargs }, ytdlpCommon()));
     const p = spawn(exe("yt-dlp"), args, { windowsHide: true });
     let out = "", err = "";
     p.stdout.on("data", d => out += d.toString("utf8"));
@@ -363,12 +377,10 @@ function probeMeta(url, cargs) {
     p.on("error", e => reject(new Error("无法启动 yt-dlp：" + e.message + "（请确认 tools/yt-dlp.exe 存在）")));
     p.on("close", code => {
       if (code !== 0) {
-        const last = err.split(/\r?\n/).filter(Boolean).slice(-1)[0] || ("yt-dlp 退出码 " + code);
-        const needCookies = /cookies?/i.test(last) && !cargs.length;
-        const friendly = needCookies
-          ? "该站点（如抖音）需要真实浏览器 Cookie。两种办法：① 完全退出 Chrome/Edge 后，在导入框选『使用浏览器Cookie』；② 用浏览器插件导出一份 cookies.txt（Netscape 格式）放到项目根目录或 tools/ 目录。"
-          : ("解析链接失败：" + last);
-        return reject(new Error(friendly));
+        /* 归类而不是原样抛英文：用户看到 "timed out" 不知道该干什么，
+           但"这台机器连不上该站点，去设置里填代理"是能行动的 */
+        const c = ytdlp.classifyError(err, { hasProxy: !!currentProxy() });
+        return reject(new Error(c.message));
       }
       const lines = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       resolve({ id: lines[0] || "", title: lines[1] || "", duration: parseFloat(lines[2]) || 0 });
@@ -382,18 +394,10 @@ function startDownload(url, meta, job, cargs, dir) {
   job.dir = base;
   ensureDLDir(base);
   const outTpl = path.join(base, "%(id)s.%(ext)s");
-  const args = [
-    "--no-playlist",
-    "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-    "--merge-output-format", "mp4",
-    "--remux-video", "mp4",
-    "--ffmpeg-location", getToolsDir(),
-    "--restrict-filenames",
-    "--newline", "--no-mtime",
-    "-o", outTpl,
-    ...cargs,
-    "--", url,
-  ];
+  const args = ytdlp.buildArgs(Object.assign(
+    { mode: "download", url, outTpl, ffmpegDir: getToolsDir(), extraArgs: cargs },
+    ytdlpCommon()
+  ));
   const p = spawn(exe("yt-dlp"), args, { windowsHide: true });
   job.status = "downloading";
 
@@ -416,8 +420,7 @@ function startDownload(url, meta, job, cargs, dir) {
   p.on("close", async code => {
     if (code !== 0) {
       job.status = "error";
-      const last = errtail.split(/\r?\n/).map(s => s.trim()).filter(Boolean).slice(-1)[0];
-      job.error = last || ("yt-dlp 退出码 " + code);
+      job.error = ytdlp.classifyError(errtail, { hasProxy: !!currentProxy() }).message;
       return;
     }
     /* 优先取预期的 id.mp4；站点改了 id 时兜底取本任务目录里最新的 mp4
@@ -864,6 +867,26 @@ const server = http.createServer(async (req, res) => {
     if (!c.enabled) return sendJSON(res, 409, { error: "电脑端尚未配置大模型" });
     console.log("[ai] 已向 " + (req.socket.remoteAddress || "?") + " 下发大模型 Key（手机直连同步）");
     return sendJSON(res, 200, { ok: true, base: c.base, model: c.model, key: c.key });
+  }
+
+  /* ---------- 下载代理 ----------
+     读只回掩码后的地址：代理 URL 可能带账号密码，那玩意儿和 API Key 同级。
+     写沿用 AI 配置那条边界——只许本机，局域网即使有令牌也不能改。 */
+  if (req.method === "GET" && req.url.split("?")[0] === "/api/ytdlp/proxy") {
+    const p = currentProxy();
+    return sendJSON(res, 200, {
+      ok: true, configured: !!p, display: ytdlp.maskProxy(p),
+      fromEnv: !!(process.env.AI_TINGJI_YTDLP_PROXY || "").trim(),
+    });
+  }
+  if (req.method === "POST" && req.url.split("?")[0] === "/api/ytdlp/proxy") {
+    if (!isLocalReq(req)) return sendJSON(res, 403, { error: "下载代理只能在电脑本机修改" });
+    try {
+      const raw = await readBody(req, 1);
+      const body = JSON.parse(raw.toString("utf8") || "{}");
+      const saved = ytdlp.saveProxy(PROXY_FILE, body.proxy);
+      return sendJSON(res, 200, { ok: true, configured: !!saved, display: ytdlp.maskProxy(saved) });
+    } catch (e) { return sendJSON(res, 400, { error: e.message }); }
   }
   if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/config") {
     /* 写 Key 只允许本机：局域网能改配置就等于能拿走/换掉大模型账号 */

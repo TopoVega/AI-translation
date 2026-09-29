@@ -77,6 +77,9 @@ function startServer(env) {
     /* 每次独占一份配置与状态：既不读开发者本机真 Key，也不会被上一次运行写脏 */
     AI_TINGJI_LLM_CONFIG: path.join(home, `absent-${uniq}.json`),
     AI_TINGJI_AI_STATE: path.join(home, `state-${uniq}.json`),
+    /* 下载代理同理：不隔离就会读写到开发机那份真代理配置上 */
+    AI_TINGJI_YTDLP_PROXY_FILE: path.join(home, `proxy-${uniq}.txt`),
+    AI_TINGJI_YTDLP_PROXY: '',
   };
   const p = spawn(process.execPath, [path.join(root, 'web', 'server.js')], {
     cwd: root, env: Object.assign({}, process.env, base, env), stdio: 'ignore',
@@ -484,6 +487,74 @@ function notBoundOnLan(ip) {
       lanKey.ok === true && lanKey.key === 'k1' && lanKey.base.includes(String(LLM)),
       `base=${lanKey.base} keyLen=${(lanKey.key || '').length}`);
   }
+
+  console.log('\n[8.9] 下载代理与 yt-dlp 参数（YouTube 支持的地基）');
+  const ytdlp = require(path.join(root, 'web', 'ytdlp.js'));
+  const dl = ytdlp.buildArgs({
+    mode: 'download', url: 'https://youtu.be/x', outTpl: '/tmp/%(id)s.%(ext)s',
+    ffmpegDir: '/tools', proxy: 'http://127.0.0.1:7890', nodePath: 'C:\\node\\node.exe',
+  });
+  check('代理与 JS 运行时都进了参数', dl.includes('--proxy') && dl.includes('http://127.0.0.1:7890')
+    && dl.includes('--js-runtimes') && dl.some(a => a.startsWith('node:')), JSON.stringify(dl.slice(0, 6)));
+  check('URL 永远是最后一个参数且在 -- 之后（防被当成选项注入）',
+    dl[dl.length - 1] === 'https://youtu.be/x' && dl[dl.length - 2] === '--', JSON.stringify(dl.slice(-3)));
+  check('未配代理时不强加 --proxy', !ytdlp.buildArgs({ mode: 'download', url: 'u', outTpl: 't', ffmpegDir: 'f' }).includes('--proxy'));
+  check('探测模式不下载、只出元信息', (() => {
+    const a = ytdlp.buildArgs({ mode: 'probe', url: 'u', proxy: 'http://p:1' });
+    return a.includes('--simulate') && !a.includes('--merge-output-format');
+  })());
+
+  /* 报错归类：用户看得懂的中文，而不是 "timed out" */
+  const cls = t => ytdlp.classifyError(t, { hasProxy: false });
+  check('连不上 YouTube 时指向"去设置里填代理"',
+    /代理/.test(cls('Connection to www.youtube.com timed out.').message),
+    cls('Connection to www.youtube.com timed out.').message.slice(0, 40));
+  check('风控类单独可辨（换出口或配 Cookie）',
+    cls('Sign in to confirm you\'re not a bot').kind === 'bot', cls('Sign in to confirm you\'re not a bot').kind);
+  check('私密/年龄限制归到需要登录', cls('Private video').kind === 'login');
+  check('需要 Cookie 的旧文案仍归到 cookies', cls('account: Cookies are required').kind === 'cookies');
+  check('格式不可用与不支持的链接分别成类',
+    cls('Requested format is not available').kind === 'format' && cls('Unsupported URL').kind === 'unsupported');
+  check('认不出的错误保留原文而不是编一个原因',
+    cls('某种没见过的失败').kind === 'unknown' && /没见过的失败/.test(cls('某种没见过的失败').message));
+  check('已配代理时网络类提示不再教用户去配代理',
+    !/设置里配置下载代理/.test(ytdlp.classifyError('unable to connect', { hasProxy: true }).message),
+    ytdlp.classifyError('unable to connect', { hasProxy: true }).message.slice(0, 40));
+
+  /* 带凭据的代理地址绝不能被回显出去 */
+  check('掩码只留协议与主机端口，凭据被抹掉',
+    ytdlp.maskProxy('http://user:secretpw@127.0.0.1:7890') === 'http://127.0.0.1:7890',
+    ytdlp.maskProxy('http://user:secretpw@127.0.0.1:7890'));
+  check('无凭据地址原样保留主机端口', ytdlp.maskProxy('socks5://10.0.0.1:1080') === 'socks5://10.0.0.1:1080');
+  check('裸 host:port 也能补全协议', ytdlp.maskProxy('127.0.0.1:7890') === 'http://127.0.0.1:7890');
+
+  const proxyGet0 = await (await fetch(`${BASE}/api/ytdlp/proxy`)).json();
+  check('未配置时读到的 configured=false 且没有原文字段',
+    proxyGet0.configured === false && !('proxy' in proxyGet0), JSON.stringify(proxyGet0));
+  const pSave = await fetch(`${BASE}/api/ytdlp/proxy`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ proxy: 'http://u:p@127.0.0.1:9' }),
+  });
+  const pSaveJ = await pSave.json();
+  check('本机可写入代理，且回显是掩码后的',
+    pSave.status === 200 && pSaveJ.configured === true && pSaveJ.display === 'http://127.0.0.1:9',
+    JSON.stringify(pSaveJ));
+  const pBad = await (await fetch(`${BASE}/api/ytdlp/proxy`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proxy: 'not a proxy' }),
+  }));
+  check('格式不对的代理地址被拒（400）', pBad.status === 400, String(pBad.status));
+  if (ip) {
+    const lanProxy = await fetch(`http://${ip}:${PORT}/api/ytdlp/proxy`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proxy: 'http://evil:1' }),
+    });
+    check('局域网不得改下载代理 → 403（与 AI 配置同一道闸）', lanProxy.status === 403, String(lanProxy.status));
+    const lanGet = await (await fetch(`http://${ip}:${PORT}/api/ytdlp/proxy`)).json();
+    check('局域网可读到的也只有掩码', lanGet.configured === true && !JSON.stringify(lanGet).includes('p@'), JSON.stringify(lanGet));
+  }
+  const cleared = await fetch(`${BASE}/api/ytdlp/proxy`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ proxy: '' }),
+  });
+  check('传空即清除并回到直连', (await cleared.json()).configured === false);
 
   srv.kill(); llmSrv.close();
   console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

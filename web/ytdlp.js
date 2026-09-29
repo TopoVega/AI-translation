@@ -1,0 +1,137 @@
+"use strict";
+/* yt-dlp 参数拼装与报错归类，单独成模块是为了能被冒烟测试直接调用
+   （和 net-guard 同样的理由：这些判断是纯逻辑，不该靠"跑一次下载"来验）。 */
+
+const fs = require("fs");
+
+/* 代理地址来源：环境变量优先，其次本机配置文件。
+   配置文件里可能带账号密码（http://user:pass@host:port），所以它必须被 gitignore，
+   而且任何日志/接口回显都不许原样带出——只回"有没有配、是什么协议"。 */
+function readProxy(envValue, filePath) {
+  if (envValue && String(envValue).trim()) return String(envValue).trim();
+  if (!filePath) return "";
+  try {
+    if (fs.existsSync(filePath)) return fs.readFileSync(filePath, "utf8").trim();
+  } catch (e) { /* 读不到就当没配 */ }
+  return "";
+}
+
+function saveProxy(filePath, value) {
+  const v = String(value || "").trim();
+  if (!v) { try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) {} return ""; }
+  if (!/^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(v) && !/^[\w.-]+:\d+$/.test(v)) {
+    throw new Error("代理地址格式不对，形如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080");
+  }
+  const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : "http://" + v;
+  fs.writeFileSync(filePath, normalized);
+  return normalized;
+}
+
+/* 把 http://user:pass@host:port 里的凭据抹掉，供日志与状态回显使用 */
+function maskProxy(p) {
+  if (!p) return "";
+  try {
+    const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(p) ? p : "http://" + p);
+    if (u.username) u.username = u.username.replace(/./g, "*");
+    if (u.password) u.password = "***";
+    return u.protocol + "//" + u.host;
+  } catch (e) {
+    return String(p).replace(/\/\/[^@/]*@/, "//***@");
+  }
+}
+
+/* yt-dlp 2026.x 解 YouTube 的签名挑战需要一个 JS 运行时；找不到时报
+   "JS Challenge Providers: ... (unavailable)" 并退回受限格式。
+   本服务本身就跑在 node 上，process.execPath 就是现成的绝对路径，无需探测。 */
+function runtimeArgs(nodePath) {
+  if (!nodePath) return [];
+  return ["--js-runtimes", "node:" + nodePath];
+}
+
+const PROBE_PRINT = ["--print", "%(id)s", "--print", "%(title)s", "--print", "%(duration)s"];
+
+/* 清晰度上限：YouTube 会给到 4K/8K，抖音基本不会。手机看片不需要，
+   而 4K 一条就是几个 GB，还会把转写前的抽音频拖成瓶颈。默认夹到 1080p。 */
+const MAX_H = Number(process.env.AI_TINGJI_MAX_HEIGHT) || 1080;
+const FORMAT = `bv*[height<=${MAX_H}][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*[height<=${MAX_H}]/b`;
+
+function buildArgs(o) {
+  const proxy = (o.proxy || "").trim();
+  const common = [];
+  if (proxy) common.push("--proxy", proxy);
+  common.push(...runtimeArgs(o.nodePath));
+  if (o.cookiesArgs && o.cookiesArgs.length) common.push(...o.cookiesArgs);
+  if (o.mode === "probe") {
+    return ["--simulate", "--no-warnings", ...PROBE_PRINT, ...common, ...(o.extraArgs || []), "--", o.url];
+  }
+  return [
+    "--no-playlist",
+    "-f", FORMAT,
+    "--merge-output-format", "mp4",
+    "--remux-video", "mp4",
+    "--ffmpeg-location", o.ffmpegDir,
+    "--restrict-filenames",
+    "--newline", "--no-mtime",
+    "-o", o.outTpl,
+    ...common,
+    ...(o.extraArgs || []),
+    "--", o.url,
+  ];
+}
+
+/* yt-dlp 的原始报错是一行英文，用户看不懂也做不了什么。
+   归类顺序有意为之：先判"登录/风控"这类需要换 Cookie 或换出口的，
+   再判网络不可达——没配代理时这条最常被命中，提示要指向日志里那个真正的开关。 */
+const RULES = [
+  {
+    kind: "bot",
+    test: /sign in to confirm|not a bot|captcha|prove you'?re? (a )?human|403 forbidden/i,
+    fix: has => "被站点风控了（要求登录或验证身份）。" + (has
+      ? "当前已走代理，多半是这个出口 IP 被标记：换个代理节点，或配合浏览器 Cookie 再试。"
+      : "试试在设置里配置下载代理换个出口 IP，或导出浏览器 Cookie 放到项目根目录 cookies.txt。"),
+  },
+  {
+    kind: "login",
+    test: /private video|members.only|age[ -]?restrict|login to age|account to be age/i,
+    fix: () => "这个视频需要登录才能看（私密/会员/年龄限制）。用你自己已登录的浏览器导出一份 cookies.txt 放到项目根目录或 tools/ 目录。",
+  },
+  {
+    kind: "cookies",
+    test: /cookies?/i,
+    fix: () => "该站点需要真实浏览器 Cookie。两种办法：① 完全退出 Chrome/Edge 后，在导入框选『使用浏览器Cookie』；② 用浏览器插件导出一份 cookies.txt（Netscape 格式）放到项目根目录或 tools/ 目录。",
+  },
+  {
+    kind: "network",
+    test: /timed out|unable to connect|connection refused|getaddrinfo|network is unreachable|couldn'?t connect|connecterror|sslcertverifyfailed|read error|broken pipe/i,
+    fix: has => has
+      ? "配好的代理连不上（" + "请确认代理客户端在运行、端口没写错）。"
+      : "这台机器连不上该站点。国内访问 YouTube 等站点需要在「设置 → 下载代理」里填一个可用代理，例如 http://127.0.0.1:7890。",
+  },
+  {
+    kind: "format",
+    test: /requested format is not available|no formats|format.*not found/i,
+    fix: () => "找不到可下载的格式（站点改了流，或这个视频只有特殊编码）。可以把链接换一条试试，或等 yt-dlp 更新。",
+  },
+  {
+    kind: "unsupported",
+    test: /unsupported url|is not a valid url|unable to extract/i,
+    fix: () => "这个链接我认不出来。请确认粘贴的是视频页地址（不是分享文案里的短链或用户主页）。",
+  },
+  {
+    kind: "unavailable",
+    test: /video unavailable|has been removed|does not exist/i,
+    fix: () => "视频不存在或已被删除。",
+  },
+];
+
+function classifyError(raw, ctx) {
+  const text = String(raw || "");
+  ctx = ctx || {};
+  const last = text.split(/\r?\n/).filter(Boolean).slice(-1)[0] || "yt-dlp 退出码非 0";
+  for (const r of RULES) {
+    if (r.test.test(text)) return { kind: r.kind, message: r.fix(!!ctx.hasProxy), raw: last.slice(0, 300) };
+  }
+  return { kind: "unknown", message: "下载失败：" + last, raw: last.slice(0, 300) };
+}
+
+module.exports = { readProxy, saveProxy, maskProxy, runtimeArgs, buildArgs, classifyError };
