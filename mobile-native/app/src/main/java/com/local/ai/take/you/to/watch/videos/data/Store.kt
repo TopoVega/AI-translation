@@ -49,6 +49,11 @@ class Store(private val context: Context, val api: Api, val prefs: Prefs) {
         if (r.name == null) r.name = "记录"
         if (r.state == null) r.state = St.ERROR
         r.transcript = r.transcript.filter { it != null && it.text != null }.toMutableList()
+        /* 旧版本存下的 fullText 时间戳是每段从 0 重来的相对值，AI 纪要会被它带偏。
+           segments 一直是绝对时间，所以能就地重建，不必重跑二十几分钟转写。 */
+        if (r.fullText.isNotEmpty() && r.transcript.size > 1 && timestampsReset(r.fullText)) {
+            r.fullText = rebuildFullText(r.transcript)
+        }
     }
 
     private fun saveAsync() {

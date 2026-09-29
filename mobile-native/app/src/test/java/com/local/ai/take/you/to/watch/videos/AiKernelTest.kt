@@ -238,7 +238,7 @@ class AiKernelTest {
             assertTrue("web/ai.js 里找不到这句提示词：$it —— 两份实现开始漂移了", flat.contains(it))
         }
         /* 版本号两边必须一样：缓存键带着它，不一致会让两端各自算一遍钱 */
-        assertTrue(js.contains("PROMPT_VERSION = \"v1\""))
+        assertTrue(js.contains("PROMPT_VERSION = \"v2\""))
         /* 反向也要成立：Kotlin 侧拼出来的整段里不能混进 JS 没有的新句子 */
         assertTrue(MINUTES_SYS.contains("你是视频纪要助手"))
         assertTrue(MAP_SYS.startsWith(MINUTES_SYS))

@@ -19,7 +19,10 @@ const path = require("path");
 const crypto = require("crypto");
 const { guardProxyURL, redirectBlocked } = require("./net-guard");
 
-const PROMPT_VERSION = "v1";
+/* v2：v1 期间 result.text 的分段时间戳没平移到全片绝对时间，
+   且长视频时间轴被合并阶段压成开头几分钟——那批缓存内容是错的，
+   靠版本号让它们自然失效，而不是继续被"命中缓存不花钱"复用。 */
+const PROMPT_VERSION = "v2";
 const CHAT_TIMEOUT_MS = Number(process.env.AI_TINGJI_LLM_TIMEOUT_MS) || 180000;
 const CACHE_MAX = 60;
 const QUOTA = { minutes: Number(process.env.AI_TINGJI_LLM_DAY_MINUTES) || 30, ask: Number(process.env.AI_TINGJI_LLM_DAY_ASK) || 200 };

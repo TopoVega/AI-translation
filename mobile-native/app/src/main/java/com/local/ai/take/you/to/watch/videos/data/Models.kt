@@ -11,6 +11,26 @@ data class Segment(
     var text: String = ""
 )
 
+/* ---------- 存量记录的 fullText 修复 ----------
+   旧版服务端把 180 秒一段的转写文本直接串起来，却没给每段内部的时间戳加段起点偏移，
+   于是 fullText 里的时间每 180 秒回退一次：一条 33 分钟的视频回退 10 次，
+   末句"我们下个视频见"标着 149 秒。服务端已修，但手机上落盘的旧记录仍是坏的，
+   而 AI 纪要吃的就是这份文本。segments 是绝对时间、没被污染，所以能就地重建。 */
+private val TS_RE = Regex("\\[(\\d+(?:\\.\\d+)?)\\]")
+
+fun timestampsReset(text: String): Boolean {
+    var prev = -1.0
+    for (m in TS_RE.findAll(text)) {
+        val v = m.groupValues[1].toDoubleOrNull() ?: continue
+        if (v < prev - 1) return true
+        prev = v
+    }
+    return false
+}
+
+fun rebuildFullText(segs: List<Segment>): String =
+    segs.joinToString("\n") { "[" + it.start + "][" + it.end + "]" + it.text }
+
 /* 一条视频记录：下载 + 转写 + 本地缓存 三段生命周期都落在它身上 */
 data class Record(
     var id: Long = 0,
