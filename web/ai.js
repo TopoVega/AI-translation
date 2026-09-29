@@ -364,18 +364,30 @@ async function generateMinutes(cfg, input, onProgress) {
     }
     if (!partials.length) throw new AiError("分段小结全部失败，未能生成纪要", 502);
     if (onProgress) onProgress(parts.length, parts.length + 1, "正在合并成完整纪要…");
+    /* 摘要要点之外，必须把各段小结里已经解析出的真实时间戳一起交给合并阶段。
+       早先只喂 title/summary/points，合并阶段没有任何真值可抄，
+       于是一条 33 分钟视频的时间轴被编成 0:00~3:30 均匀间隔——看着规整，全是假的。 */
     const digest = partials.map(p =>
-      `【${p.title || "片段"}】${p.summary}\n` + (p.points || []).map(x => "· " + x).join("\n")
+      `【${p.title || "片段"}】${p.summary}\n` + (p.points || []).map(x => "· " + x).join("\n") +
+      "\n本段真实时间戳：\n" + (p.sections || []).map(s => `[${fmtTs(s.at)}] ${s.heading || ""} ${s.text || ""}`).join("\n")
     ).join("\n\n");
     const r2 = await chat(cfg, [
-      { role: "system", content: MINUTES_SYS },
+      { role: "system", content: MINUTES_SYS + "sections 的 at 只能从上面各段已给出的时间戳里选，一个字都不要新编。" },
       { role: "user", content: "下面是一部长视频的分段小结，请合并成一份完整、不重复的纪要：\n\n" + digest },
     ], { maxTokens: 2400, json: true });
     minutes = normalizeMinutes(extractJSON(r2.text), durationSec);
     if (!minutes) throw new AiError("合并阶段没有返回可解析的 JSON", 502);
-    /* 分段小结里的时间戳未必落在最终结构里，合并后补一份局部要点兜底 */
-    if (!minutes.sections.length) {
-      minutes.sections = partials.filter(p => p.title).map(p => ({ at: 0, heading: p.title, text: p.summary }));
+    /* 合并阶段仍可能自己编时间。拿"各段真值"当白名单校验：对不上就退回各段自己的
+       sections——那些是从原文真实时间戳解析出来的，宁可粗也别假。 */
+    const realAts = new Set(partials.flatMap(p => p.sections.map(s => s.at)));
+    const trusted = minutes.sections.filter(s => realAts.has(s.at));
+    if (trusted.length >= 2) {
+      minutes.sections = trusted;
+    } else {
+      const fromParts = partials.flatMap(p => p.sections);
+      minutes.sections = fromParts.length
+        ? fromParts.map(s => ({ at: s.at, heading: clip(s.heading, 80), text: clip(s.text, 600) })).sort((a, b) => a.at - b.at)
+        : partials.filter(p => p.title).map(p => ({ at: 0, heading: p.title, text: p.summary }));
     }
   }
   const result = Object.assign({}, minutes, { chunked, model: cfg.model, promptVersion: PROMPT_VERSION, generatedAt: Date.now() });

@@ -598,6 +598,16 @@ function jobPercent(job) {
   }
   return job.percent;
 }
+/* 分段转写时模型每段都返回"本段内从 0 开始"的相对时间戳。下面拼 segments 加了
+   i*JOB_SEG_SEC 偏移，但拼 text 早期漏了，于是 3 分钟以上的视频里 result.text 会出现
+   多次时间戳回退——末句"我们下个视频见"标着 149 秒，AI 纪要的时间轴只能跟着错。
+   这里把每段的 [数字] 时间标记统一平移到全片绝对时间。 */
+function offsetTsText(text, offSec) {
+  if (!text || !offSec) return text || "";
+  return text.replace(/\[(\d+(?:\.\d+)?)\]/g,
+    (m, n) => "[" + (Math.round((parseFloat(n) + offSec) * 100) / 100) + "]");
+}
+
 async function runTranscribeJob(job, inputFile, cfg) {
   ensureDLDir();
   const tmpDir = fs.mkdtempSync(path.join(DL_DIR, "job_"));
@@ -634,7 +644,7 @@ async function runTranscribeJob(job, inputFile, cfg) {
       job.segRateMsPerSec = job.segRateMsPerSec ? Math.round(job.segRateMsPerSec * 0.6 + rate * 0.4) : Math.round(rate);
       segRateHistory = job.segRateMsPerSec;
       ai.metric("segRateMsPerSec", segRateHistory);
-      textAll += (j.text || "") + (j.text ? "\n" : "");
+      textAll += offsetTsText(j.text || "", i * JOB_SEG_SEC) + (j.text ? "\n" : "");
       if (j.segments && j.segments.length) {
         anySeg = true;
         for (const s of j.segments) {
