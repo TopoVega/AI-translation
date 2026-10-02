@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -111,6 +112,9 @@ fun DetailScreen(id: Long, onBack: () -> Unit, onOpenAiSetup: () -> Unit) {
     val recs by app.store.records.collectAsState()
     val r = recs.firstOrNull { it.id == id } ?: return
     var tab by remember { mutableStateOf(0) }
+    /* 滚动位置记在顶层：切去"AI 纪要"再切回来时 TranscriptPane 会被销毁重建，
+       状态留在自己身上的话列表就跳回第一行了 */
+    val transcriptListState = rememberLazyListState()
     val context = LocalContext.current
 
     /* 播放器在详情页顶层创建，播放区与转写区共享同一实例 */
@@ -187,7 +191,7 @@ fun DetailScreen(id: Long, onBack: () -> Unit, onOpenAiSetup: () -> Unit) {
                拿到的是整个 Column 的高度约束，播放区一高就被挤出屏幕 */
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
-                    0 -> TranscriptPane(r, player, posSec, searching, kw) { kw = it }
+                    0 -> TranscriptPane(r, player, posSec, searching, kw, transcriptListState) { kw = it }
                     1 -> MinutesPane(r, player, onOpenAiSetup)
                     else -> QAPane(r, player, onOpenAiSetup)
                 }
@@ -417,6 +421,7 @@ private fun TranscriptPane(
     posSec: Double,
     searching: Boolean,
     kw: String,
+    listState: LazyListState,
     onKw: (String) -> Unit
 ) {
     val rows = remember(r.id, r.transcript.size, r.fullText) { buildRows(r.transcript) }
@@ -424,7 +429,6 @@ private fun TranscriptPane(
         if (kw.isEmpty()) mergeWithFrames(rows, r.frames)
         else rows.mapIndexed { i, row -> TItem.Row(row, i) }.filter { it.row.text.contains(kw) }
     }
-    val listState = rememberLazyListState()
     val cs = rememberCoroutineScope()
 
     val activeIdx = remember(rows, posSec) {
@@ -508,7 +512,10 @@ private fun TranscriptRow(row: TRow, active: Boolean, onClick: () -> Unit) {
             fmtClock(row.t),
             fontSize = 12.sp,
             color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-            modifier = Modifier.width(46.dp)
+            /* 宽度按 sp 给：系统把字体调大时（fontScale>1）dp 宽度不会跟着长，
+               "00:03" 就会被折成 "00:0" + "3" 两行。maxLines 是兜底。 */
+            maxLines = 1, softWrap = false,
+            modifier = Modifier.width(with(LocalDensity.current) { 40.sp.toDp() })
         )
         /* 只显示时间 + 内容：说话人标签对读转写没用，反而占一行 */
         Text(row.text, Modifier.weight(1f), fontSize = 15.sp, lineHeight = 20.sp)
