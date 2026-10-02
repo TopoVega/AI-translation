@@ -44,6 +44,11 @@ class Prefs(ctx: Context) {
         get() = (sp.getString("ai_model", "") ?: "").trim()
         set(v) { sp.edit().putString("ai_model", v.trim()).apply() }
 
+    /* AI 配置页只自动弹一次：每次都拦路比拦路本身更烦人 */
+    var aiSetupSeen: Boolean
+        get() = sp.getBoolean("ai_setup_seen", false)
+        set(v) { sp.edit().putBoolean("ai_setup_seen", v).apply() }
+
     /* 当日调用计数：手机上的东西容易被连点，账单不该靠自觉 */
     fun aiCallsToday(): Int {
         return if (sp.getString("ai_day", null) == today()) sp.getInt("ai_calls", 0) else 0

@@ -35,7 +35,8 @@ object AiHub {
             ?: return AiMode(AiSrc.OFF, "", "连不上电脑端的 AI 服务。请确认电脑上的「AI带你看视频」正在运行，" +
                 "并且是在本次更新之后重启过的（旧进程没有 AI 接口）。")
         return if (j.optBoolean("enabled")) AiMode(AiSrc.PC, j.optString("model"), "")
-        else AiMode(AiSrc.OFF, "", "电脑端还没配置大模型：在电脑端「设置 → AI 能力」里填写接口地址与 Key。")
+        else AiMode(AiSrc.OFF, "", "电脑端还没配置大模型：在电脑端「设置 → AI 纪要 / 问答」里填写接口地址与 Key，" +
+            "或在下面开启手机直连。")
     }
 
     /* 设置页的"测试并保存"：真的发一次最小请求，别只看字段填没填 */

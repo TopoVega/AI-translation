@@ -11,8 +11,8 @@ android {
         applicationId "com.local.ai.take.you.to.watch.videos"
         minSdk 26
         targetSdk 35
-        versionCode 43
-        versionName "3.7.1"
+        versionCode 44
+        versionName "3.8.0"
     }
 
     buildTypes {
@@ -59,4 +59,11 @@ dependencies {
     /* 单元测试跑在 JVM 上，android.jar 里的 org.json 是一抛"not mocked"的空壳；
        要真测 normalizeMinutes / extractJSON 这类解析逻辑，就得给测试类路径放一份真实现 */
     testImplementation 'org.json:json:20240303'
+}
+
+/* 真接口用例（RealApiSmokeTest）默认跳过：AGP 的单测 JVM 不继承 shell 环境变量，
+   所以要把 AI_TINGJI_REAL_TEST 显式透进去，否则设了也白设、用例永远"跳过却算通过"。 */
+tasks.withType(Test).configureEach {
+    def realCfg = System.getenv('AI_TINGJI_REAL_TEST')
+    if (realCfg) environment 'AI_TINGJI_REAL_TEST', realCfg
 }

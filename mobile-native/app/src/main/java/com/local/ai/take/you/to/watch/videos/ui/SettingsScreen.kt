@@ -25,10 +25,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,7 +40,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.local.ai.take.you.to.watch.videos.App
@@ -48,7 +47,7 @@ import com.local.ai.take.you.to.watch.videos.media.decodeQr
 import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsScreen(onOpenCache: () -> Unit) {
+fun SettingsScreen(onOpenCache: () -> Unit, onOpenAiSetup: () -> Unit) {
     val app = App.get
     val conn by app.api.conn.collectAsState()
     val scope = rememberCoroutineScope()
@@ -213,110 +212,33 @@ fun SettingsScreen(onOpenCache: () -> Unit) {
 
         Spacer(Modifier.height(12.dp))
 
-        /* ---- 手机直连大模型（可选） ---- */
-        val cs = rememberCoroutineScope()
-        var directOn by remember { mutableStateOf(app.prefs.aiDirectOn) }
-        var dBase by remember { mutableStateOf(app.prefs.aiBase) }
-        var dKey by remember { mutableStateOf(app.prefs.aiKey) }
-        var dModel by remember { mutableStateOf(app.prefs.aiModel) }
-        var dMsg by remember { mutableStateOf("") }
-        var dBusy by remember { mutableStateOf(false) }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("手机直连大模型", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                        Text(
-                            "开了之后不用连电脑也能出纪要和问答；关掉则一切照旧走电脑。",
-                            fontSize = 12.sp, color = MaterialTheme.colorScheme.outline, lineHeight = 17.sp
-                        )
-                    }
-                    Switch(checked = directOn, onCheckedChange = {
-                        directOn = it; app.prefs.aiDirectOn = it; dMsg = ""
-                    })
-                }
-                if (directOn) {
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = dBase,
-                        onValueChange = { dBase = it; app.prefs.aiBase = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("接口地址（OpenAI 兼容）") },
-                        placeholder = { Text("https://open.bigmodel.cn/api/paas/v4") },
-                        singleLine = true, shape = RoundedCornerShape(12.dp)
-                    )
-                    OutlinedTextField(
-                        value = dKey,
-                        onValueChange = { dKey = it; app.prefs.aiKey = it },
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                        label = { Text("API Key") },
-                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    OutlinedTextField(
-                        value = dModel,
-                        onValueChange = { dModel = it; app.prefs.aiModel = it },
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                        label = { Text("模型名（留空 = glm-4-air）") },
-                        singleLine = true, shape = RoundedCornerShape(12.dp)
-                    )
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(enabled = !dBusy, onClick = {
-                            dMsg = ""; dBusy = true
-                            cs.launch {
-                                dMsg = try {
-                                    "✓ " + com.local.ai.take.you.to.watch.videos.net.AiHub
-                                        .testDirect(com.local.ai.take.you.to.watch.videos.net.AiHub.cfg(app.prefs))
-                                } catch (e: Exception) {
-                                    "✗ " + (e.message ?: e.javaClass.simpleName)
-                                }
-                                dBusy = false
-                            }
-                        }) { Text(if (dBusy) "测试中…" else "测试连接") }
-                        OutlinedButton(enabled = !dBusy, onClick = {
-                            dMsg = ""; dBusy = true
-                            cs.launch {
-                                val (code, j) = app.api.aiKeyFromPc()
-                                when {
-                                    code == 200 && j.optString("key").isNotEmpty() -> {
-                                        app.prefs.aiBase = j.optString("base")
-                                        app.prefs.aiKey = j.optString("key")
-                                        if (j.optString("model").isNotEmpty()) app.prefs.aiModel = j.optString("model")
-                                        dBase = app.prefs.aiBase; dKey = app.prefs.aiKey; dModel = app.prefs.aiModel
-                                        dMsg = "✓ 已从电脑取回地址与 Key"
-                                    }
-                                    code == 409 -> dMsg = "✗ 电脑端还没配置大模型，先在电脑端「设置 → AI 能力」填好"
-                                    code == 0 -> dMsg = "✗ " + j.optString("error")
-                                    else -> dMsg = "✗ 电脑端拒绝（$code）"
-                                }
-                                dBusy = false
-                            }
-                        }) { Text("从电脑取 Key") }
-                        Text(
-                            "今日已用 ${app.prefs.aiCallsToday()} 次",
-                            fontSize = 12.sp, color = MaterialTheme.colorScheme.outline
-                        )
-                    }
-                    if (dMsg.isNotEmpty()) {
-                        Text(
-                            dMsg, fontSize = 12.sp, lineHeight = 18.sp,
-                            color = if (dMsg.startsWith("✓")) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
-                    }
+        /* ---- AI 能力（纪要 / 问答）：配置细节收进专门页，这里只报状态 ---- */
+        var aiMode by remember { mutableStateOf<com.local.ai.take.you.to.watch.videos.net.AiMode?>(null) }
+        LaunchedEffect(Unit) {
+            aiMode = com.local.ai.take.you.to.watch.videos.net.AiHub.mode(app.prefs, app.api)
+        }
+        val am = aiMode
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenAiSetup)
+        ) {
+            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("AI 能力（纪要 / 问答）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     Text(
-                        "Key 只写进这台手机的私有存储，不会打进安装包、也不会上传到任何地方。" +
-                            "代价是：手机丢失或被 root 后 Key 有暴露风险，且这台设备上的调用" +
-                            "不再受电脑那份预算与缓存约束（本地限 ${com.local.ai.take.you.to.watch.videos.net.AiHub.DAY_LIMIT} 次/天）。",
-                        fontSize = 11.sp, color = MaterialTheme.colorScheme.outline,
-                        lineHeight = 16.sp, modifier = Modifier.padding(top = 8.dp)
+                        when {
+                            am == null -> "检测中…"
+                            am.src == com.local.ai.take.you.to.watch.videos.net.AiSrc.OFF -> "未就绪 · " + am.why
+                            else -> (if (am.src == com.local.ai.take.you.to.watch.videos.net.AiSrc.DIRECT)
+                                "手机直连大模型" else "由电脑的大模型代跑") + " · " + am.model
+                        },
+                        fontSize = 12.sp, maxLines = 3,
+                        color = if (am != null && am.src == com.local.ai.take.you.to.watch.videos.net.AiSrc.OFF)
+                            MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
+                        lineHeight = 17.sp
                     )
                 }
+                Text("\u203a", fontSize = 20.sp, color = MaterialTheme.colorScheme.outline)
             }
         }
 

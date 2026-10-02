@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,12 +65,21 @@ private val COL_WARN = Color(0xFFD97706)
 private val COL_ERR = Color(0xFFDC2626)
 
 @Composable
-fun HomeScreen(onOpen: (Long) -> Unit, onImport: () -> Unit, onSettings: () -> Unit) {
+fun HomeScreen(onOpen: (Long) -> Unit, onImport: () -> Unit, onSettings: () -> Unit, onOpenAiSetup: () -> Unit) {
     val app = App.get
     val records by app.store.records.collectAsState()
     val conn by app.api.conn.collectAsState()
     var kw by remember { mutableStateOf("") }
     var delTarget by remember { mutableStateOf<Record?>(null) }
+    /* AI 不可用的提示只在"电脑明明连着、AI 却没配好"时出现：
+       电脑没开机时右上角的连接球已经在说了，别重复 nag。 */
+    var aiWhy by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(conn.connected, records.size) {
+        if (conn.connected && records.isNotEmpty()) {
+            val m = com.local.ai.take.you.to.watch.videos.net.AiHub.mode(app.prefs, app.api)
+            aiWhy = if (m.src == com.local.ai.take.you.to.watch.videos.net.AiSrc.OFF) m.why else null
+        } else aiWhy = null
+    }
 
     val filtered = remember(records, kw) {
         if (kw.isEmpty()) records
@@ -117,6 +127,25 @@ fun HomeScreen(onOpen: (Long) -> Unit, onImport: () -> Unit, onSettings: () -> U
                 singleLine = true,
                 shape = RoundedCornerShape(22.dp)
             )
+
+            val why = aiWhy
+            if (!why.isNullOrEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp)).background(Color(0xFFFFF4E5))
+                        .clickable(onClick = onOpenAiSetup).padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("AI 纪要与问答还没就绪", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = COL_WARN)
+                        Text(
+                            why, fontSize = 11.5.sp, lineHeight = 16.sp, color = COL_WARN,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text("去配置 ›", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = COL_WARN)
+                }
+            }
 
             LazyColumn(
                 modifier = Modifier.weight(1f),

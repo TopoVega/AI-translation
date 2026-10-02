@@ -46,6 +46,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -105,7 +106,7 @@ private val COL_LINK = Color(0xFF0089FF)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DetailScreen(id: Long, onBack: () -> Unit) {
+fun DetailScreen(id: Long, onBack: () -> Unit, onOpenAiSetup: () -> Unit) {
     val app = App.get
     val recs by app.store.records.collectAsState()
     val r = recs.firstOrNull { it.id == id } ?: return
@@ -187,8 +188,8 @@ fun DetailScreen(id: Long, onBack: () -> Unit) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
                     0 -> TranscriptPane(r, player, posSec, searching, kw) { kw = it }
-                    1 -> MinutesPane(r, player)
-                    else -> QAPane(r, player)
+                    1 -> MinutesPane(r, player, onOpenAiSetup)
+                    else -> QAPane(r, player, onOpenAiSetup)
                 }
             }
         }
@@ -665,7 +666,7 @@ private fun CiteText(
 /* ---------- AI 纪要 ---------- */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
+private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>, onOpenAiSetup: () -> Unit) {
     if (r.fullText.isEmpty()) {
         EmptyBody("📋", "转写完成后，这里会生成内容纪要")
         return
@@ -838,6 +839,9 @@ private fun MinutesPane(r: Record, player: MutableState<ExoPlayer?>) {
                                 mode.why.ifEmpty { "尚未开启 AI 能力。" } + "下面这份是本地算法摘出来的，不是大模型写的。",
                                 fontSize = 12.sp, color = MaterialTheme.colorScheme.error, lineHeight = 18.sp
                             )
+                            TextButton(onClick = onOpenAiSetup) {
+                                Text("去配置 AI 能力 ›", fontSize = 13.sp)
+                            }
                             Spacer(Modifier.height(12.dp))
                         }
                         SectionLabel("摘要")
@@ -883,7 +887,7 @@ private fun SectionLabel(t: String) {
 private data class QMsg(val role: String, val text: String, val cites: Set<Int> = emptySet(), val byAI: Boolean = false)
 
 @Composable
-private fun QAPane(r: Record, player: MutableState<ExoPlayer?>) {
+private fun QAPane(r: Record, player: MutableState<ExoPlayer?>, onOpenAiSetup: () -> Unit) {
     val app = App.get
     val cs = rememberCoroutineScope()
     var mode by remember(r.id) { mutableStateOf(AiMode(AiSrc.OFF, "", "")) }
@@ -979,6 +983,23 @@ private fun QAPane(r: Record, player: MutableState<ExoPlayer?>) {
                         .clickable(enabled = !pending) { answer(chip) }
                         .padding(horizontal = 12.dp, vertical = 7.dp)
                 ) { Text(chip, fontSize = 13.sp) }
+            }
+        }
+        if (!aiOn) {
+            /* 光说"没启用"没用，得给一个能点的地方 */
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+                    .clickable(onClick = onOpenAiSetup),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    "⚠ " + mode.why.ifEmpty { "尚未开启 AI 能力" },
+                    fontSize = 11.5.sp, color = MaterialTheme.colorScheme.error, lineHeight = 16.sp,
+                    modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis
+                )
+                Text("去配置 ›", fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary)
             }
         }
         Row(

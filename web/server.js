@@ -910,7 +910,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/minutes") {
     const cfg = ai.config();
     try {
-      if (!cfg.enabled) return sendJSON(res, 503, { error: "尚未配置大模型：请在电脑端「设置 → AI 能力」填写接口地址与 Key" });
+      if (!cfg.enabled) return sendJSON(res, 503, { error: "尚未配置大模型：请在电脑端「设置 → AI 纪要 / 问答」填写接口地址与 Key" });
       const raw = await readBody(req, 1);
       const input = JSON.parse(raw.toString("utf8"));
       const ip = String(req.socket.remoteAddress || "?");
@@ -941,7 +941,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url.split("?")[0] === "/api/ai/ask") {
     const cfg = ai.config();
     try {
-      if (!cfg.enabled) return sendJSON(res, 503, { error: "尚未配置大模型：请在电脑端「设置 → AI 能力」填写接口地址与 Key" });
+      if (!cfg.enabled) return sendJSON(res, 503, { error: "尚未配置大模型：请在电脑端「设置 → AI 纪要 / 问答」填写接口地址与 Key" });
       const raw = await readBody(req, 1);
       const input = JSON.parse(raw.toString("utf8"));
       const ip = String(req.socket.remoteAddress || "?");

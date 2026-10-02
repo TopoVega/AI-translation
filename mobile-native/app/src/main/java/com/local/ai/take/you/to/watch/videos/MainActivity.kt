@@ -27,12 +27,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import com.local.ai.take.you.to.watch.videos.ui.AiSetupScreen
 import com.local.ai.take.you.to.watch.videos.ui.AppTheme
 import com.local.ai.take.you.to.watch.videos.ui.CacheScreen
 import com.local.ai.take.you.to.watch.videos.ui.DetailScreen
 import com.local.ai.take.you.to.watch.videos.ui.HomeScreen
 import com.local.ai.take.you.to.watch.videos.ui.ImportSheet
 import com.local.ai.take.you.to.watch.videos.ui.SettingsScreen
+import com.local.ai.take.you.to.watch.videos.net.AiHub
+import com.local.ai.take.you.to.watch.videos.net.AiSrc
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /* 系统分享（抖音 → 本 App）落到这里，导入弹层监听它 */
@@ -66,6 +69,7 @@ sealed class Dest {
     object Home : Dest()
     object Cache : Dest()
     object Settings : Dest()
+    object AiSetup : Dest()
     data class Detail(val id: Long) : Dest()
 }
 
@@ -87,6 +91,12 @@ fun AppRoot() {
     LaunchedEffect(Unit) {
         if (app.prefs.serverAddr.isEmpty()) app.api.connect { }
         else app.api.quickCheck()
+        /* 一开机就发现 AI 用不了，而这台设备从没看过配置页——直接把人带到配置页，
+           比让他在详情页一条条撞"还没就绪"要省事。只拦这一次。 */
+        if (!app.prefs.aiSetupSeen && AiHub.mode(app.prefs, app.api).src == AiSrc.OFF) {
+            app.prefs.aiSetupSeen = true
+            nav.add(Dest.AiSetup)
+        }
     }
 
     BackHandler(enabled = nav.size > 1) { nav.removeAt(nav.size - 1) }
@@ -127,11 +137,20 @@ fun AppRoot() {
                 is Dest.Home -> HomeScreen(
                     onOpen = { nav.add(Dest.Detail(it)) },
                     onImport = { importPreset = ""; showImport = true },
-                    onSettings = { nav.clear(); nav.add(Dest.Settings) }
+                    onSettings = { nav.clear(); nav.add(Dest.Settings) },
+                    onOpenAiSetup = { nav.add(Dest.AiSetup) }
                 )
                 is Dest.Cache -> CacheScreen()
-                is Dest.Settings -> SettingsScreen(onOpenCache = { nav.clear(); nav.add(Dest.Cache) })
-                is Dest.Detail -> DetailScreen(c.id, onBack = { nav.removeAt(nav.size - 1) })
+                is Dest.Settings -> SettingsScreen(
+                    onOpenCache = { nav.clear(); nav.add(Dest.Cache) },
+                    onOpenAiSetup = { nav.add(Dest.AiSetup) }
+                )
+                is Dest.AiSetup -> AiSetupScreen(onBack = { nav.removeAt(nav.size - 1) })
+                is Dest.Detail -> DetailScreen(
+                    c.id,
+                    onBack = { nav.removeAt(nav.size - 1) },
+                    onOpenAiSetup = { nav.add(Dest.AiSetup) }
+                )
             }
         }
     }
