@@ -111,6 +111,9 @@ fun DetailScreen(id: Long, onBack: () -> Unit, onOpenAiSetup: () -> Unit) {
     val app = App.get
     val recs by app.store.records.collectAsState()
     val r = recs.firstOrNull { it.id == id } ?: return
+    /* 进度轮询改的是同一个 Record 实例，records 流按 equals 合并不会发新值；
+       不订阅 rev 的话，详情页要退出重进才看得到新进度（列表页同理，见 RecordCard） */
+    app.store.rev.collectAsState().value
     var tab by remember { mutableStateOf(0) }
     /* 滚动位置记在顶层：切去"AI 纪要"再切回来时 TranscriptPane 会被销毁重建，
        状态留在自己身上的话列表就跳回第一行了 */

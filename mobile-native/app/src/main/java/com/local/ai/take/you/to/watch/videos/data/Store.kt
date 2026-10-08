@@ -68,11 +68,18 @@ class Store(private val context: Context, val api: Api, val prefs: Prefs) {
         records.value = synchronized(list) { list.toList() }
     }
 
+    /* 原地改 Record 的字段不会让 records 发出新值：MutableStateFlow 按 equals 合并，
+       而 emit() 交出去的是同一批实例（data class 的 equals 先比引用，直接判等）。
+       结果就是手机停在旧进度上，非得切页面重进才刷新。
+       所以另开一条"版本"信号：进度类更新一律 +1，界面订阅它。 */
+    val rev = MutableStateFlow(0L)
+
     fun byId(id: Long): Record? = synchronized(list) { list.firstOrNull { it.id == id } }
 
     fun update(id: Long, block: (Record) -> Unit) {
         synchronized(list) { byId(id)?.let(block) }
         emit()
+        rev.value += 1
         saveAsync()
     }
 

@@ -217,6 +217,10 @@ fun HomeScreen(onOpen: (Long) -> Unit, onImport: () -> Unit, onSettings: () -> U
 @Composable
 fun RecordCard(rec: Record, onClick: () -> Unit, onLongClick: () -> Unit) {
     val app = App.get
+    /* 整张卡订阅 store.rev：Record 的字段是普通 var，进度轮询改的是同一个实例，
+       records 流按 equals 合并不会发新值——不订阅这条信号，卡片就会停在旧状态，
+       非得切页面重进才刷新（标题也是下载中途才拿到的，同样会漏）。 */
+    app.store.rev.collectAsState().value
     val thumb = remember(rec.id, rec.frames.firstOrNull()) {
         val f = rec.frames.firstOrNull()?.let { app.store.frameFile(rec.id, it) }
         if (f != null && f.exists()) decodeSampled(f, 220, 128) else null
@@ -274,15 +278,14 @@ private fun StatusLine(rec: Record) {
         St.ABORTED -> COL_WARN to "已中止"
         else -> COL_ERR to rec.error.ifEmpty { "转写失败" }.let { if (it.length > 18) it.take(18) + "…" else it }
     }
+    val live = rec.state == St.RUNNING || rec.state == St.QUEUED || rec.state == St.DOWNLOADING
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-            label.ifEmpty { "…" },
+            (label.ifEmpty { "…" } + if (live) " · ${rec.overallPercent}%" else ""),
             fontSize = 12.sp, color = color,
             maxLines = 1, overflow = TextOverflow.Ellipsis
         )
-        if (rec.state == St.DOWNLOADING || rec.state == St.RUNNING ||
-            rec.state == St.QUEUED || rec.caching
-        ) {
+        if (live || rec.caching) {
             LinearProgressIndicator(
                 progress = rec.overallPercent.coerceIn(0, 100) / 100f,
                 modifier = Modifier.width(72.dp).height(4.dp)
