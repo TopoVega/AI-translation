@@ -344,6 +344,7 @@ function createWindow() {
     webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, 'preload.js') }
   });
   Menu.setApplicationMenu(null);
+  hardenWebContents(win.webContents);   /* 页面里点到自定义协议链接不再弹系统窗 */
   win.loadFile(path.join(__dirname, 'loading.html'));   /* 先显示加载进度页 */
   win.on('closed', () => { win = null; });
 }
@@ -802,12 +803,16 @@ function maybeAutoCapture(wc){
     });
 }
 
-/* ---------- 窗口加固：拦截"唤起App/外部应用"跳转，只允许 http(s) ---------- */
+/* ---------- 窗口加固：拦截"唤起App/外部应用"跳转，只允许 http(s)/file ----------
+   页面里点到一个 bitbrowser:// 、snssdk:// 这类自定义协议时，Electron 默认会把它
+   交给 Windows，用户就看到"没有能打开该链接的程序"的系统弹窗。
+   will-navigate 管不到重定向，所以 will-redirect / will-frame-navigate 也要拦。 */
+const SAFE_NAV = /^(https?:|file:|blob:|data:)/i;
 function hardenWebContents(wc){
-  // 阻止跳转到 snssdk/bytedance 等自定义协议（会弹"用其他软件打开"）
-  wc.on('will-navigate', (e, url) => {
-    if (!/^https?:/i.test(url)) { e.preventDefault(); }
-  });
+  const block = (e, url) => { if (!SAFE_NAV.test(String(url || ''))) e.preventDefault(); };
+  wc.on('will-navigate', block);
+  wc.on('will-redirect', block);
+  if (typeof wc.on === 'function') { try { wc.on('will-frame-navigate', block); } catch (e) { /* 老版本没这个事件 */ } }
   // 拦截页面开新窗/外部应用；http 弹窗改为在当前窗口打开
   wc.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) { wc.loadURL(url); }

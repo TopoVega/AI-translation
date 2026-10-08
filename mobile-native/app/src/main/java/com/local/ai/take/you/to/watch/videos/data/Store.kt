@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -31,6 +32,10 @@ class Store(private val context: Context, val api: Api, val prefs: Prefs) {
     /* 正在进行的轮询任务（id -> Job），用于中止/删除时取消 */
     private val active = ConcurrentHashMap<Long, Job>()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /* 轮询连续问不到状态多久才算"电脑不可达"：Wi-Fi 漫游、息屏冻结、
+       服务端偶发慢响应都不该杀掉一个还在 GPU 上跑的任务 */
+    private val POLL_GRACE_MS = 90_000L
 
     fun load() {
         val loaded = Json.loadRecords(file)
@@ -117,9 +122,20 @@ class Store(private val context: Context, val api: Api, val prefs: Prefs) {
     private suspend fun runDownload(id: Long, link: String, cookie: String, existingJob: String?) {
         val job = existingJob ?: api.startDownload(link, cookie)
         update(id) { it.dlJobId = job; it.stage = "正在解析链接…" }
+        var quietUntil = 0L
         while (true) {
             delay(700)
-            val j = api.downloadStatus(job) ?: throw java.io.IOException("电脑服务不可达")
+            val (code, j) = api.downloadStatusOnce(job)
+            if (code == 404) throw IOException("电脑端已重启，这个下载任务不在了，请重新导入")
+            if (code == 0 || code >= 500) {
+                /* 同上：瞬时问不到就重试，满 90 秒才判不可达 */
+                val now = System.currentTimeMillis()
+                if (quietUntil == 0L) quietUntil = now + POLL_GRACE_MS
+                else if (now > quietUntil) throw IOException("电脑服务不可达（连续 ${POLL_GRACE_MS / 1000} 秒问不到状态）")
+                update(id) { it.stage = "与电脑的连接抖了一下，重试中…" }
+                continue
+            }
+            quietUntil = 0L
             when (j.optString("status")) {
                 "probing" -> update(id) { it.stage = "正在解析链接…"; it.dlPercent = 3 }
                 "downloading" -> {
@@ -158,14 +174,28 @@ class Store(private val context: Context, val api: Api, val prefs: Prefs) {
     }
 
     private suspend fun runJobPoll(id: Long, job: String) {
+        var quietUntil = 0L
         while (true) {
             delay(1500)
-            val j = api.jobStatus(job)
-            if (j == null) {
-                // 404：电脑重启过，内存任务表丢了
+            val (code, j) = api.jobStatusOnce(job)
+            if (code == 404) {
+                /* 电脑重启过，内存里的任务表确实没了——这个要立刻说清楚 */
                 update(id) { it.state = St.ERROR; it.error = "任务中断：电脑可能已重启，请重新导入"; it.stage = "" }
                 return
             }
+            if (code == 0 || code >= 500) {
+                /* 一次问不到不等于电脑死了：Wi-Fi 漫游、息屏冻结、服务端 GC 都会抖一下。
+                   以前这里直接判"电脑服务不可达"，把其实还在 GPU 上跑的任务杀掉了。 */
+                val now = System.currentTimeMillis()
+                if (quietUntil == 0L) quietUntil = now + POLL_GRACE_MS
+                else if (now > quietUntil) {
+                    update(id) { it.state = St.ERROR; it.error = "电脑服务不可达（连续 ${POLL_GRACE_MS / 1000} 秒问不到状态）"; it.stage = "" }
+                    return
+                }
+                update(id) { it.stage = "与电脑的连接抖了一下，重试中…" }
+                continue
+            }
+            quietUntil = 0L
             when (j.optString("status")) {
                 "done" -> {
                     val result: JSONObject = j.optJSONObject("result") ?: JSONObject()

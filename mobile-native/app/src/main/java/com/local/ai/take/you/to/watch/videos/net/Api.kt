@@ -229,6 +229,11 @@ class Api(private val prefs: Prefs) {
     suspend fun downloadStatus(job: String): JSONObject? =
         getJson(client, url("/api/download/status?job=") + Uri.encode(job))
 
+    /* 轮询专用：要能分清"电脑明确回了 404（任务没了）"和"这一瞬间没问到"，
+       前者该立刻报错，后者只是网络抖一下，不能判死在跑的任务 */
+    suspend fun downloadStatusOnce(job: String): Pair<Int, JSONObject> =
+        getJsonStatus(client, url("/api/download/status?job=") + Uri.encode(job))
+
     /* ---------- 转写任务 ---------- */
     suspend fun startTranscribe(mediaKey: String, title: String = ""): String {
         /* baseURL 指向电脑自己的本地模型服务（由服务端解析执行） */
@@ -242,6 +247,9 @@ class Api(private val prefs: Prefs) {
 
     suspend fun jobStatus(job: String): JSONObject? =
         getJson(client, url("/api/jobs/status?job=") + Uri.encode(job))
+
+    suspend fun jobStatusOnce(job: String): Pair<Int, JSONObject> =
+        getJsonStatus(client, url("/api/jobs/status?job=") + Uri.encode(job))
 
     suspend fun cancelJob(job: String) {
         try { postJson(url("/api/jobs/cancel"), JSONObject().put("job", job)) } catch (_: Exception) {}
