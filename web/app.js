@@ -1544,6 +1544,21 @@ function startModelChip(){
    手机把"下载 + 转写"派到电脑上之后，电脑这边原本是个盲盒：显卡跑了二十几分钟，
    屏幕上的列表一动不动。这里轮询 /api/jobs/list，把在跑的、在排队的、刚完成的都摊开。 */
 let taskTimer = null, taskOpen = true, taskRows = [];
+/* 页面内自己跑的活（小音频直传、服务端不可用时的回退循环、抓关键帧）不在服务端队列里，
+   任务条本来看不见。这里补一条本地行；页面一关它就消失——活儿确实随页面一起停了，不算谎报。 */
+let pageTask = null;
+function markPageTask(label, stage){
+  pageTask = { label: String(label || "页面内处理").slice(0, 120), stage: stage || "页面内处理中…",
+    percent: 0, startedAt: Date.now() };
+  renderTaskBar();
+}
+function clearPageTask(){ if(!pageTask) return; pageTask = null; renderTaskBar(); }
+function pageTaskRows(){
+  if(!pageTask) return [];
+  return [{ kind: "页面内", id: "page", label: pageTask.label, src: "pc", status: "running",
+    stage: pageTask.stage, percent: Math.round(pageTask.percent || 0), step: "", error: null,
+    elapsedSec: Math.max(0, Math.round((Date.now() - pageTask.startedAt) / 1000)) }];
+}
 function fmtElapsed(s){
   s = Math.round(s || 0);
   return s < 60 ? s + " 秒" : Math.floor(s/60) + " 分 " + (s%60) + " 秒";
@@ -1563,20 +1578,21 @@ async function pollTasks(){
 }
 function renderTaskBar(){
   const bar = $("taskBar"); if(!bar) return;
-  if(!taskRows.length){ bar.classList.add("hidden"); return; }
+  const all = pageTaskRows().concat(taskRows);
+  if(!all.length){ bar.classList.add("hidden"); return; }
   bar.classList.remove("hidden");
-  const run = taskRows.filter(x => x.status === "running" || x.status === "downloading");
-  const wait = taskRows.filter(x => x.status === "queued" || x.status === "probing");
-  const fromPhone = taskRows.some(x => x.src === "phone");
+  const run = all.filter(x => x.status === "running" || x.status === "downloading");
+  const wait = all.filter(x => x.status === "queued" || x.status === "probing");
+  const fromPhone = all.some(x => x.src === "phone");
   $("taskBarSummary").textContent = (run.length || wait.length)
     ? `电脑正在处理 ${run.length + wait.length} 个任务` + (wait.length ? ` · ${wait.length} 个在排队` : "")
     : "电脑任务已完成";
-  $("taskBarHint").textContent = fromPhone ? "来自手机" : "";
+  $("taskBarHint").textContent = fromPhone ? "含手机派来的活" : "";
   $("taskBarDot").className = "taskbar-dot" + ((run.length || wait.length) ? "" : " idle");
   $("taskBarToggle").textContent = taskOpen ? "收起 ▴" : "展开 ▾";
   const list = $("taskBarList");
   list.style.display = taskOpen ? "" : "none";
-  list.innerHTML = taskRows.map(x => {
+  list.innerHTML = all.map(x => {
     const bad = x.status === "error";
     const pct = bad ? 100 : Math.max(0, Math.min(100, x.percent || 0));
     return `<div class="task-row${bad ? " bad" : ""}">
@@ -1675,6 +1691,7 @@ function showProcessingUI(stepText, hintHTML){
 function setProcPct(p){
   if(typeof p !== "number") return;
   procShownPct = Math.max(procShownPct, Math.min(100, p));
+  if(pageTask){ pageTask.percent = procShownPct; renderTaskBar(); }
   const w = $("procBar"); if(!w) return;
   w.style.display = "block";
   const f = $("procBarFill"); if(f) f.style.width = procShownPct + "%";
@@ -1683,10 +1700,14 @@ function setProcPct(p){
 function stopProcTimer(){
   clearInterval(procTimer);
   const el = $("procElapsed"); if(el) el.remove();
+  /* 四条收尾路径（完成 / 中止 / 失败 / 未配置）都会经过这里，
+     页面内那一行任务也就跟着撤掉，不会留一条永远在跑的假任务 */
+  clearPageTask();
 }
 function setProcStep(txt, hint){
   const s = $("procStep"); if(s) s.textContent = txt;
   const h = document.querySelector("#pane-transcript .proc-hint"); if(h && hint) h.innerHTML = hint;
+  if(pageTask && txt){ pageTask.stage = txt; renderTaskBar(); }
 }
 /* ---------- 音轨提取与分段转写（支持大视频） ---------- */
 function extractAudioBuffer(file){
@@ -1751,6 +1772,7 @@ function abortTranscribe(){
 /* 浏览器本地处理（回退路径）：提取音轨 → 16kHz 单声道 → 分段转写 */
 async function localTranscribe(file, doc, cfg){
   /* ---- 视频或超大文件：本地提取音轨 → 16kHz 单声道 → 分段转写 ---- */
+  markPageTask(doc.name || file.name, "浏览器内提取音轨…");
   if(doc.dur > 7200){ toast("视频超过 2 小时，浏览器内存可能不足，转写可能失败"); }
   setProcStep("正在提取音轨…",
     "在浏览器本地完成，仅上传压缩后的音频（不传视频画面）<br>解码音轨约需 20-40 秒（视视频时长），请耐心等待");
@@ -1816,10 +1838,11 @@ async function uploadForJob(file){
   return j.key;
 }
 async function runServerJob(doc, file, cfg){
+  clearPageTask();          /* 交给服务端跑，任务条用服务端那一行，别重复显示 */
   const key = await uploadForJob(file);
   const r = await fetch(apiUrl("/api/jobs/transcribe"), {
     method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ media: key, config: cfg }),
+    body: JSON.stringify({ media: key, config: cfg, title: doc.name || file.name }),
   });
   const j = await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(j.error || ("创建任务失败 HTTP " + r.status));
@@ -1856,6 +1879,7 @@ async function runRealTranscribe(file, doc, cfg){
       }
     } else {
       /* ---- 小音频文件：直接上传原始文件 ---- */
+      markPageTask(file.name, "音频直传转写…");
       setProcStep("正在上传音频…", "通过本地代理转发，Key 不经过外部页面");
       const dataBase64 = await fileToBase64(file);
       setProcStep("AI 转写中（真实调用）…",
@@ -1875,6 +1899,7 @@ async function runRealTranscribe(file, doc, cfg){
     if(needExtract && file.size <= 25*1048576){
       toast("音轨提取失败（"+e.message+"），尝试直接上传原文件…");
       try {
+        markPageTask(file.name, "改走音频直传…");
         const dataBase64 = await fileToBase64(file);
         const j = await callTranscribe(cfg, file.name, file.type, dataBase64);
         doc.realResult = { text:j.text||"", segments:j.segments||null };
