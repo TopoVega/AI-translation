@@ -1540,6 +1540,63 @@ function startModelChip(){
   if(!modelTimer) modelTimer = setInterval(refreshModelChip, 8000);
 }
 
+/* ---------- 电脑端任务条 ----------
+   手机把"下载 + 转写"派到电脑上之后，电脑这边原本是个盲盒：显卡跑了二十几分钟，
+   屏幕上的列表一动不动。这里轮询 /api/jobs/list，把在跑的、在排队的、刚完成的都摊开。 */
+let taskTimer = null, taskOpen = true, taskRows = [];
+function fmtElapsed(s){
+  s = Math.round(s || 0);
+  return s < 60 ? s + " 秒" : Math.floor(s/60) + " 分 " + (s%60) + " 秒";
+}
+async function pollTasks(){
+  let j = null;
+  try {
+    const r = await fetch(withToken("/api/jobs/list"));
+    if(r.ok) j = await r.json();
+  } catch(e){ /* 服务重启的一瞬间读不到，下一轮再来 */ }
+  if(!j) return;
+  /* 结束的任务再留 90 秒，好让人看到"跑完了"而不是凭空消失 */
+  taskRows = (j.jobs || []).filter(x =>
+    x.status === "running" || x.status === "queued" || x.status === "downloading" || x.status === "probing"
+    || x.elapsedSec < 90);
+  renderTaskBar();
+}
+function renderTaskBar(){
+  const bar = $("taskBar"); if(!bar) return;
+  if(!taskRows.length){ bar.classList.add("hidden"); return; }
+  bar.classList.remove("hidden");
+  const run = taskRows.filter(x => x.status === "running" || x.status === "downloading");
+  const wait = taskRows.filter(x => x.status === "queued" || x.status === "probing");
+  const fromPhone = taskRows.some(x => x.src === "phone");
+  $("taskBarSummary").textContent = (run.length || wait.length)
+    ? `电脑正在处理 ${run.length + wait.length} 个任务` + (wait.length ? ` · ${wait.length} 个在排队` : "")
+    : "电脑任务已完成";
+  $("taskBarHint").textContent = fromPhone ? "来自手机" : "";
+  $("taskBarDot").className = "taskbar-dot" + ((run.length || wait.length) ? "" : " idle");
+  $("taskBarToggle").textContent = taskOpen ? "收起 ▴" : "展开 ▾";
+  const list = $("taskBarList");
+  list.style.display = taskOpen ? "" : "none";
+  list.innerHTML = taskRows.map(x => {
+    const bad = x.status === "error";
+    const pct = bad ? 100 : Math.max(0, Math.min(100, x.percent || 0));
+    return `<div class="task-row${bad ? " bad" : ""}">
+      <div class="task-line">
+        <span class="task-src ${esc(x.src)}">${x.src === "phone" ? "手机" : "本机"}</span>
+        <span class="task-kind">${esc(x.kind)}</span>
+        <span class="task-name" title="${esc(x.label)}">${esc(x.label)}</span>
+        <span class="task-pct">${bad ? "失败" : (x.status === "done" ? "完成" : pct + "%")}</span>
+      </div>
+      <span class="task-bar"><i style="width:${pct}%"></i></span>
+      <div class="task-meta">${esc(x.error || x.stage || "")} · 已用 ${fmtElapsed(x.elapsedSec)}</div>
+    </div>`;
+  }).join("");
+}
+function toggleTaskBar(){ taskOpen = !taskOpen; renderTaskBar(); }
+function startTaskBar(){
+  pollTasks();
+  if(!taskTimer) taskTimer = setInterval(pollTasks, 2500);
+}
+
 /* ---------- 下载目录自动导入（配合浏览器下载插件，如 抖音下载大师） ---------- */
 let watchState = { enabled:false, dir:"", defaultDir:"" };
 let watchTimer = null;
@@ -1999,6 +2056,7 @@ function finishProcessing(real){
   renderList();
   refreshGear();
   startModelChip();
+  startTaskBar();
   loadWatchConfig();
   /* 手机 App 启动即自动连电脑：先验已存地址/Tailscale，再扫描当前网段；找不到才弹设置 */
   if (isNativeApp()) {

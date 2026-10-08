@@ -168,14 +168,32 @@ function notBoundOnLan(ip) {
   const up = await r.json().catch(() => ({}));
   check('上传成功并返回 key', r.status === 200 && !!up.key, JSON.stringify(up));
   const cfg = { baseURL: `http://127.0.0.1:${UPSTREAM}/v1`, model: 'fake' };
-  const mk = () => fetch(`${BASE}/api/jobs/transcribe`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ media: up.key, config: cfg }),
+  const mk = (title) => fetch(`${BASE}/api/jobs/transcribe`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ media: up.key, config: cfg, title: title || '' }),
   }).then(x => x.json());
-  const j1 = await mk(), j2 = await mk();
+  const j1 = await mk(), j2 = await mk('手机派来的那条');
   check('两个任务均已创建', !!j1.job && !!j2.job, JSON.stringify([j1, j2]));
   await sleep(300);
   const s2 = await (await fetch(`${BASE}/api/jobs/status?job=${j2.job}`)).json();
   check('第二个任务进入排队', s2.queued === true || s2.status === 'queued', JSON.stringify(s2));
+  /* 排队不能只说"排队中"：手机/电脑看到这句话都会以为卡死 */
+  check('排队文案说清第几位、在等谁',
+    /排队中 · 第 1 位/.test(s2.stage) && /正在处理/.test(s2.stage), s2.stage);
+
+  /* 电脑端任务条的数据源：下载 + 转写合成一份清单，谁发起的、跑到哪都要在 */
+  const ls = await (await fetch(`${BASE}/api/jobs/list`)).json();
+  check('任务总览列出两个任务并标记正在跑',
+    Array.isArray(ls.jobs) && ls.jobs.length >= 2 && ls.running === true,
+    JSON.stringify(ls).slice(0, 160));
+  const row1 = (ls.jobs || []).find(x => x.id === j1.job);
+  const row2 = (ls.jobs || []).find(x => x.id === j2.job);
+  check('总览里在跑的任务有百分比，排队的有位次',
+    !!row1 && row1.status === 'running' && typeof row1.percent === 'number'
+    && !!row2 && /第 1 位/.test(row2.stage), JSON.stringify([row1, row2]).slice(0, 240));
+  check('任务带来源与可读名字（本机回退到文件名，手机可带标题）',
+    !!row1 && row1.src === 'pc' && /\.wav$/.test(row1.label) && !!row2 && row2.label === '手机派来的那条',
+    JSON.stringify([row1 && row1.label, row2 && row2.label, row1 && row1.src]));
   let s1 = null;
   for (let i = 0; i < 40; i++) {
     s1 = await (await fetch(`${BASE}/api/jobs/status?job=${j1.job}`)).json();

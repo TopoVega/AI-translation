@@ -144,7 +144,7 @@ class Store(private val context: Context, val api: Api, val prefs: Prefs) {
             val rec = byId(id) ?: return@launchPipeline
             if (rec.mediaKey.isEmpty()) return@launchPipeline
             update(id) { it.state = St.QUEUED; it.stage = "提交转写任务…" }
-            val job = api.startTranscribe(rec.mediaKey)
+            val job = api.startTranscribe(rec.mediaKey, rec.name)
             update(id) { it.jobId = job; it.state = St.RUNNING }
             runJobPoll(id, job)
         }

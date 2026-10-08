@@ -44,6 +44,33 @@
   body.body-detail .topbar { display:none; }
   /* 顶部栏隐藏后，详情页应占满整个视口高度，否则底部留 56px 空白 */
   body.body-detail .detail { height:100vh; }
+
+  /* ===== 电脑端任务条：手机派来的下载/转写要在电脑上看得见 ===== */
+  .taskbar {
+    position:sticky; top:56px; z-index:19; background:#fff; border-bottom:1px solid #e8eaed;
+    padding:8px 20px 10px; box-shadow:0 2px 6px rgba(0,0,0,.04);
+  }
+  body.body-detail .taskbar { top:0; }
+  .taskbar-head { display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13px; }
+  .taskbar-dot { width:8px; height:8px; border-radius:50%; background:#0089ff; animation:taskPulse 1.2s infinite; flex:none; }
+  .taskbar-dot.idle { background:#16a34a; animation:none; }
+  @keyframes taskPulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+  .taskbar-hint { color:#8a93a3; font-size:12px; }
+  .taskbar-toggle { margin-left:auto; color:#0089ff; font-size:12px; flex:none; }
+  .taskbar-list { margin-top:4px; max-height:210px; overflow:auto; }
+  .task-row { padding:7px 0 8px; border-top:1px dashed #eef0f2; }
+  .task-row:first-child { border-top:none; }
+  .task-line { display:flex; align-items:center; gap:8px; font-size:12.5px; min-width:0; }
+  .task-src { padding:1px 6px; border-radius:6px; font-size:11px; background:#e6f2ff; color:#0064d6; flex:none; }
+  .task-src.phone { background:#fff0ea; color:#d9480f; }
+  .task-kind { color:#8a93a3; font-size:11.5px; flex:none; }
+  .task-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }
+  .task-pct { color:#0089ff; font-variant-numeric:tabular-nums; flex:none; }
+  .task-row.bad .task-pct { color:#ef4444; }
+  .task-meta { color:#8a93a3; font-size:11.5px; margin-top:4px; }
+  .task-bar { display:block; height:4px; border-radius:2px; background:#eef0f2; margin-top:5px; overflow:hidden; }
+  .task-bar i { display:block; height:100%; background:linear-gradient(90deg,#0089ff,#3aa0ff); border-radius:2px; transition:width .4s; }
+  .task-row.bad .task-bar i { background:#ef4444; }
   .logo { display:flex; align-items:center; gap:10px; font-size:17px; font-weight:600; }
   .logo-mark {
     width:32px; height:32px; border-radius:8px; background:linear-gradient(135deg,#0089ff,#0064d6);
@@ -478,6 +505,17 @@
         </button>
         <div class="avatar">张</div>
       </div>
+</div>
+
+<!-- ================= 电脑端任务条（手机派来的活在这里看得见） ================= -->
+<div class="taskbar hidden" id="taskBar">
+  <div class="taskbar-head" onclick="toggleTaskBar()">
+    <span class="taskbar-dot" id="taskBarDot"></span>
+    <b id="taskBarSummary">电脑正在处理任务</b>
+    <span class="taskbar-hint" id="taskBarHint"></span>
+    <span class="taskbar-toggle" id="taskBarToggle">收起 ▴</span>
+  </div>
+  <div class="taskbar-list" id="taskBarList"></div>
 </div>
 
 <!-- ================= 页面1：听记列表 ================= -->

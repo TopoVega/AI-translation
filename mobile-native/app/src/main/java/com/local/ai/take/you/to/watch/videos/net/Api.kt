@@ -230,10 +230,11 @@ class Api(private val prefs: Prefs) {
         getJson(client, url("/api/download/status?job=") + Uri.encode(job))
 
     /* ---------- 转写任务 ---------- */
-    suspend fun startTranscribe(mediaKey: String): String {
+    suspend fun startTranscribe(mediaKey: String, title: String = ""): String {
         /* baseURL 指向电脑自己的本地模型服务（由服务端解析执行） */
         val cfg = JSONObject().put("baseURL", "http://127.0.0.1:8000/v1")
-        val body = JSONObject().put("media", mediaKey).put("config", cfg)
+        /* 带上标题：电脑端任务条只显示 mediaKey（一串文件名哈希）等于没说 */
+        val body = JSONObject().put("media", mediaKey).put("config", cfg).put("title", title)
         val (code, j) = postJson(url("/api/jobs/transcribe"), body)
         if (code != 200) throw IOException(j.optString("error", "HTTP $code"))
         return j.getString("job")

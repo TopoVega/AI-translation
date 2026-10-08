@@ -310,7 +310,7 @@ function scanWatch() {
 const JOBS = {};
 function newJob() {
   const id = "dl_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-  JOBS[id] = { id, status: "probing", percent: 0, title: "", duration: 0, file: null, error: null, startedAt: Date.now() };
+  JOBS[id] = { id, status: "probing", percent: 0, stage: "", title: "", duration: 0, file: null, error: null, src: "pc", startedAt: Date.now() };
   // 简单回收：保留最近 50 个任务
   const keys = Object.keys(JOBS);
   if (keys.length > 50) { for (const k of keys.slice(0, keys.length - 50)) delete JOBS[k]; }
@@ -465,11 +465,17 @@ function extractUrl(t) {
    浏览器里做「提取音轨 → 分段 → 逐段调用」，页面一切到后台就会被冻结，手机上直接中断。
    这里把整条链路搬到服务端：前端只负责上传与轮询，切页面、最小化、息屏都不影响。 */
 const TRANSCRIBE_JOBS = {};
-function newTranscribeJob() {
+/* 任务是谁发起的：电脑端要能一眼看出"这是手机派来的活" */
+function jobSrc(destDir) { return destDir === PHONE_DIR ? "phone" : "pc"; }
+function newTranscribeJob(meta) {
+  const m = meta || {};
   const id = "tr_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   TRANSCRIBE_JOBS[id] = {
     id, status: "queued", phase: "queued", stage: "排队中", percent: 0,
     done: 0, total: 0, result: null, error: null, cancel: false,
+    label: String(m.label || "").slice(0, 120),
+    title: String(m.title || "").slice(0, 120),
+    src: m.src === "phone" ? "phone" : "pc",
     startedAt: Date.now(), phaseStartedAt: Date.now(), segStartedAt: 0,
     segRateMsPerSec: segRateHistory, segSec: 0,
   };
@@ -500,6 +506,17 @@ function pumpJobs() {
 function queuePosition(id) {
   const i = JOB_QUEUE.findIndex(x => x.job.id === id);
   return i < 0 ? 0 : i + 1;
+}
+function runningJob() {
+  for (const k in TRANSCRIBE_JOBS) { const j = TRANSCRIBE_JOBS[k]; if (j.status === "running") return j; }
+  return null;
+}
+function jobLabel(j) { return j.title || j.label || j.id; }
+/* 排队不能只甩一句"排队中"：手机上看到这句话只会以为卡死了。
+   把在跑的是哪个任务、跑到多少百分比一起说清楚。 */
+function queueStage(job, pos) {
+  const run = runningJob();
+  return `排队中 · 第 ${pos} 位 · ` + (run ? `正在处理「${jobLabel(run)}」${jobPercent(run)}%` : "即将开始");
 }
 function ffmpegBin() { return path.join(getToolsDir(), IS_WIN ? "ffmpeg.exe" : "ffmpeg"); }
 function ffprobeBin() { return path.join(getToolsDir(), IS_WIN ? "ffprobe.exe" : "ffprobe"); }
@@ -784,7 +801,7 @@ const server = http.createServer(async (req, res) => {
       /* 桌面 Electron 优先使用内置浏览器抓抖音；手机/PWA 没有内置浏览器时，
          直接回退到 yt-dlp + cookies.txt / 浏览器 Cookie，手机只需粘贴链接即可。 */
       if (/douyin\.com|iesdouyin\.com/i.test(cleanUrl) && typeof global.__douyinFetcher === "function") {
-        const job = newJob(); job.status = "downloading"; job.percent = 2; job.dir = destDir; job.stage = "正在打开视频页面…";
+        const job = newJob(); job.status = "downloading"; job.percent = 2; job.dir = destDir; job.src = jobSrc(destDir); job.stage = "正在打开视频页面…";
         sendJSON(res, 200, { job: job.id });
         const onProg = (pct, note) => {
           if (typeof pct === "number") job.percent = Math.max(2, Math.min(99, pct));
@@ -808,7 +825,7 @@ const server = http.createServer(async (req, res) => {
       const ALLOWED_BROWSER = ["chrome", "edge", "firefox", "brave", "chromium", "opera", "vivaldi", "safari"];
       const br = String(browser || "").toLowerCase();
       const cargs = ALLOWED_BROWSER.includes(br) ? ["--cookies-from-browser", br] : cookieArgs();
-      const job = newJob(); job.dir = destDir;
+      const job = newJob(); job.dir = destDir; job.src = jobSrc(destDir);
       sendJSON(res, 200, { job: job.id });
       // 异步执行：先探测元信息再下载，前端通过 status 轮询进度
       (async () => {
@@ -1078,7 +1095,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/api/jobs/transcribe") {
     try {
       const raw = await readBody(req, 2);
-      const { media, config } = JSON.parse(raw.toString("utf8"));
+      const { media, config, title } = JSON.parse(raw.toString("utf8"));
       const cfg = config || {};
       const baseURL = (cfg.baseURL || "").replace(/\/+$/, "");
       if (!baseURL) return sendJSON(res, 400, { error: "缺少 baseURL" });
@@ -1087,7 +1104,7 @@ const server = http.createServer(async (req, res) => {
       const file = resolveMedia(media);
       if (!file || !fs.existsSync(file)) return sendJSON(res, 404, { error: "媒体不存在或已过期，请重新导入" });
       if (!toolsReady()) return sendJSON(res, 500, { error: "未找到 tools/ 下的 ffmpeg 与 ffprobe，无法在服务端处理" });
-      const job = newTranscribeJob();
+      const job = newTranscribeJob({ label: path.basename(file), title, src: isLocalReq(req) ? "pc" : "phone" });
       sendJSON(res, 200, { job: job.id });
       enqueueTranscribeJob(job, file, cfg);   /* 入队串行执行，前端轮询状态 */
     } catch (e) {
@@ -1115,12 +1132,47 @@ const server = http.createServer(async (req, res) => {
     const pos = queuePosition(job.id);
     return sendJSON(res, 200, {
       status: job.status,
-      stage: pos ? `排队中（前面还有 ${pos} 个任务）` : liveStage(job),
+      stage: pos ? queueStage(job, pos) : liveStage(job),
       queued: pos > 0,
       phase: pos ? "queued" : job.phase,
       percent: pos ? PCT.queued : jobPercent(job),
       done: job.done, total: job.total, result: job.result, error: job.error,
     });
+  }
+
+  /* ---------- 电脑端任务总览 ----------
+     手机把活派到电脑上之后，电脑这边原本什么都看不到：任务在显卡上跑了二十几分钟，
+     屏幕上还是一个静止的列表，人自然以为卡死了。这里把下载 + 转写两类任务合成一份
+     清单给电脑端页面轮询，排队的那条还要说清"在等谁、它跑到哪了"。 */
+  if (req.method === "GET" && req.url.split("?")[0] === "/api/jobs/list") {
+    const now = Date.now();
+    const rows = [];
+    for (const k in TRANSCRIBE_JOBS) {
+      const j = TRANSCRIBE_JOBS[k], pos = queuePosition(j.id);
+      rows.push({
+        kind: "转写", id: j.id, label: jobLabel(j), src: j.src, status: j.status,
+        phase: pos ? "queued" : j.phase,
+        stage: pos ? queueStage(j, pos) : liveStage(j),
+        percent: pos ? PCT.queued : jobPercent(j),
+        step: j.total ? `${j.done}/${j.total} 段` : "",
+        error: j.error, startedAt: j.startedAt, elapsedSec: Math.round((now - j.startedAt) / 1000),
+      });
+    }
+    const DL_STAGE = { probing: "解析链接中…", downloading: "电脑上下载中…", done: "下载完成", error: "下载失败" };
+    for (const k in JOBS) {
+      const j = JOBS[k];
+      rows.push({
+        kind: "下载", id: j.id, label: j.title || (j.file ? path.basename(String(j.file)) : "") || j.id,
+        src: j.src || "pc", status: j.status, phase: j.status,
+        stage: j.stage || DL_STAGE[j.status] || j.status,
+        percent: Math.round(j.percent || 0), step: "",
+        error: j.error, startedAt: j.startedAt, elapsedSec: Math.round((now - j.startedAt) / 1000),
+      });
+    }
+    const rank = r => (r.status === "running" || r.status === "downloading") ? 0
+      : (r.status === "queued" || r.status === "probing") ? 1 : 2;
+    rows.sort((a, b) => rank(a) - rank(b) || a.elapsedSec - b.elapsedSec);
+    return sendJSON(res, 200, { running: !!runningJob(), now, jobs: rows.slice(0, 24) });
   }
 
   /* ---------- 静态文件 ---------- */
