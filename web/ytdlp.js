@@ -84,7 +84,15 @@ function extractorArgs() {
 function buildArgs(o) {
   const proxy = (o.proxy || "").trim();
   const common = [...extractorArgs()];
-  if (proxy) common.push("--proxy", proxy);
+  /* proxyPolicy 由 sites.js 按站点给出（见 web/sites.js 的说明）：
+     direct = 境内站点强制直连；auto = 有代理用代理、没代理也显式直连。
+     两种都显式传 --proxy，才能盖掉 yt-dlp 默认继承的系统 HTTP(S)_PROXY 环境变量。
+     不传 proxyPolicy 时保持旧行为，兼容已有调用方与测试。 */
+  if (o.proxyPolicy === "direct" || o.proxyPolicy === "auto") {
+    common.push("--proxy", o.proxyPolicy === "direct" ? "" : proxy);
+  } else if (proxy) {
+    common.push("--proxy", proxy);
+  }
   common.push(...runtimeArgs(o.nodePath));
   if (o.cookiesArgs && o.cookiesArgs.length) common.push(...o.cookiesArgs);
   if (o.mode === "probe") {
@@ -93,13 +101,19 @@ function buildArgs(o) {
     else out.push(...PROBE_PRINT);
     return [...out, ...common, ...(o.extraArgs || []), "--", o.url];
   }
-  return [
+  const out = [
     "--no-playlist",
     "-f", FORMAT,
     "--merge-output-format", "mp4",
     "--remux-video", "mp4",
     "--ffmpeg-location", o.ffmpegDir,
-    "--restrict-filenames",
+  ];
+  /* 「仅下载」要拿中文标题当文件名：--restrict-filenames 会把非 ASCII 全洗成下划线，
+     《三分钟学会…》会变成一堆 _____。Windows 上 yt-dlp 本来就会替掉非法字符，
+     不需要这道 ASCII 化；转写导入仍保持原样，文件名规则不变。 */
+  if (o.noRestrict !== true) out.push("--restrict-filenames");
+  return [
+    ...out,
     "--newline", "--no-mtime",
     "-o", o.outTpl,
     ...common,
@@ -129,14 +143,18 @@ const RULES = [
   {
     kind: "cookies",
     test: /cookies?/i,
-    fix: () => "该站点需要真实浏览器 Cookie。两种办法：① 完全退出 Chrome/Edge 后，在导入框选『使用浏览器Cookie』；② 用浏览器插件导出一份 cookies.txt（Netscape 格式）放到项目根目录或 tools/ 目录。",
+    fix: (has, site) => site === "douyin"
+      ? "抖音网页版要求 fresh cookies（不登录也行，但必须是新鲜的）。桌面版会自动改用内置浏览器截流；网页版请完全退出 Chrome/Edge 后在导入框选『用浏览器 Cookie』，或用插件导出 cookies.txt 放到项目根目录 / tools/ 目录。"
+      : "该站点需要真实浏览器 Cookie。两种办法：① 完全退出 Chrome/Edge 后，在导入框选『使用浏览器Cookie』；② 用浏览器插件导出一份 cookies.txt（Netscape 格式）放到项目根目录或 tools/ 目录。",
   },
   {
     kind: "network",
     test: /timed out|unable to connect|connection refused|getaddrinfo|network is unreachable|couldn'?t connect|connecterror|sslcertverifyfailed|read error|broken pipe/i,
-    fix: has => has
+    fix: (has, site) => has
       ? "配好的代理连不上（" + "请确认代理客户端在运行、端口没写错）。"
-      : "这台机器连不上该站点。国内访问 YouTube 等站点需要在「设置 → 下载代理」里填一个可用代理，例如 http://127.0.0.1:7890。",
+      : (site === "youtube"
+        ? "这台机器连不上 YouTube。国内访问需要在「设置 → 下载代理」里填一个可用代理，例如 http://127.0.0.1:7890。"
+        : "这台机器连不上该站点，请检查网络；如果设置里填了代理，可清空后重试。"),
   },
   {
     kind: "format",
@@ -145,8 +163,13 @@ const RULES = [
   },
   {
     kind: "unsupported",
+    test: /douyin\.com\/note\//i,
+    fix: () => "这是抖音「图文」（图集）内容，不是视频，暂不支持下载。请换一条视频类的分享链接。",
+  },
+  {
+    kind: "unsupported",
     test: /unsupported url|is not a valid url|unable to extract/i,
-    fix: () => "这个链接我认不出来。请确认粘贴的是视频页地址（不是分享文案里的短链或用户主页）。",
+    fix: () => "这个链接我认不出来。支持视频页地址和分享短链；主页、直播间、图文内容暂不支持，换条视频链接试试。",
   },
   {
     kind: "unavailable",
@@ -174,7 +197,7 @@ function classifyError(raw, ctx) {
   ctx = ctx || {};
   const last = text.split(/\r?\n/).filter(Boolean).slice(-1)[0] || "yt-dlp 退出码非 0";
   for (const r of RULES) {
-    if (r.test.test(text)) return { kind: r.kind, message: r.fix(!!ctx.hasProxy), raw: last.slice(0, 300) };
+    if (r.test.test(text)) return { kind: r.kind, message: r.fix(!!ctx.hasProxy, ctx.site), raw: last.slice(0, 300) };
   }
   return { kind: "unknown", message: "下载失败：" + last, raw: last.slice(0, 300) };
 }

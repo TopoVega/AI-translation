@@ -1,6 +1,6 @@
 {
   "name": "ai-take-you-to-watch-videos",
-  "version": "1.0.0",
+  "version": "3.8.4",
   "description": "AI带你看视频 - 电脑本地模型驱动的音视频下载、转写与观看应用",
   "main": "electron/main.js",
   "author": "topol",
@@ -10,8 +10,11 @@
     "dist": "chcp 65001 >nul && node scripts/build.js",
     "dist:slim": "chcp 65001 >nul && node scripts/build.js --slim",
     "dist:full": "chcp 65001 >nul && node scripts/build.js --bundle-venv",
-    "lint": "eslint web/app.js web/server.js web/sw.js web/gen-icons.js electron",
-    "test": "node scripts/smoke-test.js"
+    "lint": "eslint \"web/*.js\" \"scripts/*.js\" \"electron/*.js\" --ignore-pattern web/jsQR.js --ignore-pattern web/qrcode-generator.js",
+    "test": "node scripts/smoke-test.js",
+    "test:download": "node scripts/verify-download-save.js",
+    "test:sites": "node scripts/verify-sites.js",
+    "test:package": "node scripts/verify-package.js"
   },
   "devDependencies": {
     "electron": "^31.7.7",

@@ -342,7 +342,11 @@ async function connectToServer(verbose){
   toast("已自动连接电脑：" + found.url, 5000);
   return true;
 }
+let _lastConnOk = null;
 function renderConn(){
+  /* 刚连上电脑时刷新一次真实 AI 状态，问答框提示才不会一直停在中性文案 */
+  if(conn.ok && _lastConnOk !== true) aiStatus(true);
+  _lastConnOk = conn.ok;
   const chip = $("connChip");
   if(chip){
     chip.classList.toggle("on", conn.ok);
@@ -699,7 +703,7 @@ async function importFromUrl(url, browser){
   const filename = (s.title || "在线视频") + ".mp4";
   const file = new File([blob], filename, { type:"video/mp4" });
   toast("下载完成，开始转写…");
-  addDocFromMedia(file, { name: filename, isVideo:true, desc:"来自在线链接 · AI 转写中…" });
+  addDocFromMedia(file, { name: filename, isVideo:true, desc:"来自在线链接 · AI 转写中…", serverMedia: s.file });
 }
 
 /* ============ 导入入口：建记录 → 抓关键帧 → 转写 ============ */
@@ -720,6 +724,8 @@ function addDocFromMedia(file, opts){
       time:nowStr(), dur, size:(file.size/1048576).toFixed(1)+" MB",
       src:"upload", by:"我", me:true, shared:false,
       mediaUrl:url, mediaBlob:file, hasMedia:true, isVideo, realResult:null, frames:null, folderId:null,
+      /* 链接导入时文件已在服务端磁盘上：转写直接用 /media/<key>，不再回传同一份文件 */
+      serverMedia: opts.serverMedia || null,
     };
     docs.unshift(doc); renderHome();
     saveDoc(doc);
@@ -798,9 +804,8 @@ async function processImported(file, doc){
       saveDoc(doc);
     } catch(e){ doc.frames = null; toast("关键帧抓取失败（"+e.message+"），仅做纯文字转写"); }
   }
-  const cfg = getCfg();
-  if(cfg && cfg.baseURL){ await runRealTranscribe(file, doc, cfg); }
-  else { showNotConfigured(); }
+  /* getCfg() 总会回退到本地大模型默认配置，「未配置」分支不可达，已移除 */
+  await runRealTranscribe(file, doc, getCfg());
 }
 
 /* ============ 详情页 ============ */
@@ -983,9 +988,17 @@ async function aiStatus(force){
   if(_aiStatus && !force) return _aiStatus;
   try {
     const r = await fetch(withToken("/api/ai/status"));
-    if(r.ok){ _aiStatus = await r.json(); _aiStatusKnown = true; }
-  } catch(e){}
+    if(r.ok){ _aiStatus = await r.json(); _aiStatusKnown = true; applyQaPlaceholder(_aiStatus); }
+  } catch(e){ applyQaPlaceholder(null); }
   return _aiStatus || { enabled:false };
+}
+/* 问答框提示随真实 AI 状态变化：配了大模型报模型名，没配就明说是本地检索 */
+function applyQaPlaceholder(st){
+  const el = $("qaInput"); if(!el) return;
+  if(!st){ el.placeholder = "向 AI 提问（AI 服务未连接，暂用本地检索）"; return; }
+  el.placeholder = st.enabled
+    ? ("向 AI 提问（" + (st.model || "已配置大模型") + "）")
+    : "向 AI 提问（本地关键词检索）";
 }
 function mobileGallery(){
   const frames = (curDoc && curDoc.frames) || [];
@@ -1188,7 +1201,6 @@ function abortTranscribe(){
 async function retryTranscribe(){
   if(!curDoc) return;
   const cfg = getCfg();
-  if(!cfg || !cfg.baseURL){ showNotConfigured(); return; }
   if(!curDoc.mediaBlob){
     if(curDoc.hasMedia){
       const blob = await loadMediaBlob(curDoc.id);
@@ -1401,19 +1413,31 @@ async function tickJobs(){
     if(curDoc) renderDetailMeta();
   } finally { ticking = false; }
 }
-async function runServerJob(doc, file, cfg){
-  const key = await uploadForJob(file);
+async function createServerJob(media, cfg){
   const r = await fetch(apiUrl("/api/jobs/transcribe"), {
     method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ media: key, config: cfg }),
+    body: JSON.stringify({ media, config: cfg }),
   });
   const j = await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(j.error || ("创建任务失败 HTTP " + r.status));
-  doc.jobId = j.job;
-  saveDoc(doc);
+  return j.job;
+}
+async function runServerJob(doc, file, cfg){
+  let jobId = null;
+  /* 链接导入：文件已在服务端磁盘上，直接复用 /media/<key>，省掉整段回传上传 */
+  if(doc.serverMedia){
+    try { jobId = await createServerJob(doc.serverMedia, cfg); }
+    catch(e){ toast("服务端媒体登记已失效，改用本地副本提交…"); }
+  }
+  if(!jobId){
+    const key = await uploadForJob(file);
+    jobId = await createServerJob(key, cfg);
+  }
+  doc.jobId = jobId;
+  await saveDoc(doc);
   startJobTicker();
   return await new Promise((resolve, reject)=>{
-    const sub = onJob(j.job, (st)=>{
+    const sub = onJob(jobId, (st)=>{
       if(st.status === "done"){ sub.off(); resolve(st.result); }
       else if(st.status === "error"){ sub.off(); reject(new Error(st.error || "服务端转写失败")); }
       else if(st.status === "gone"){ sub.off(); reject(new Error("服务端任务已丢失（电脑可能已重启）")); }
@@ -1470,13 +1494,6 @@ async function runRealTranscribe(file, doc, cfg){
     showTranscribeError(err.message);
   }
 }
-function showNotConfigured(){
-  clearInterval(procTimer);
-  $("txList").innerHTML = '<div class="proc-fail"><div class="t">未配置转写接口</div>' +
-    '<div class="m">请在设置 → 高级 · 转写接口 里配置后再导入</div>' +
-    '<button class="retry" onclick="switchView(\'settings\')">去设置</button></div>';
-}
-
 /* ---------- 转写结果解析（与桌面版一致） ---------- */
 function splitChunks(text, maxLen){
   maxLen = maxLen || 80;

@@ -405,6 +405,7 @@ async function openDetail(id, processing){
     if(curDoc.realResult){ renderTranscript(""); renderMinutes(); }
     return;
   }
+  if(curDoc.jobLost && !curDoc.realResult){ showJobLostPanel(curDoc); return; }
   renderTranscript(""); renderMinutes();
   $("qaThreads").innerHTML = "";
   addQA("ai","我是本篇听记的 AI 助手，可以帮您总结要点、追溯原文。试试下方的快捷提问～");
@@ -691,60 +692,7 @@ function aiAnswer(q){
   return "暂无转写内容。请先导入音视频并完成真实转写后再提问。";
 }
 
-/* ============ 模板弹窗 ============ */
-const tplData = {
-  "推荐":[
-    ["📊","图文纪要","图文融合，一图掌握会议全貌与关键要点","NEW",1],
-    ["📝","会议纪要","智能总结会议内容与要点","FREE",1],
-    ["🗒️","日常记录","帮我分段总结摘要","FREE",1],
-    ["🤝","客户拜访","拜访要点总结，沉淀客户跟进线索","FREE",1],
-    ["💼","面试报告","适用于企业招聘的结构化面试评估","FREE",1],
-    ["📚","学习笔记","帮我精准捕捉课堂精华","FREE",1],
-  ],
-  "会议":[["📝","会议纪要","智能总结会议内容与要点","FREE",1],["📊","图文纪要","图文融合的会议全貌","NEW",1],["🎥","直播回放导入","导入直播回放自动生成纪要","FREE",1]],
-  "面试":[["💼","面试报告","结构化面试评估表","FREE",1],["🎤","采访速记","采访问答式整理","FREE",1]],
-  "销售":[["📞","电话记录","通话要点归纳","FREE",1],["🤝","客户拜访","拜访要点总结","FREE",1]],
-  "医疗":[["🏥","病例讨论","病例讨论会结构化记录","",1],["💊","用药指导","医嘱与用药说明记录","",1]],
-  "法律":[["⚖️","庭审记录","庭审要点与时间线","",1],["📑","合同谈判","条款分歧与让步记录","",1]],
-  "金融":[["📈","路演记录","路演问答与投资亮点","",1]],
-  "教育":[["🏫","教研活动","教研讨论与课程设计","",1],["🎓","参观游览","参观讲解与学习记录","NEW",1]],
-  "自定义":[["➕","新建模板","自由编辑模板字段，适配企业流程","",0]],
-};
-let curCat="推荐";
-function openTemplate(){
-  $("maskTpl").classList.remove("hidden");
-  $("tplCats").innerHTML=Object.keys(tplData).map(c=>`<span class="cat-chip ${c===curCat?"active":""}" onclick="pickCat('${c}')">${c}</span>`).join("");
-  renderTplCards();
-}
-function pickCat(c){ curCat=c; openTemplate(); }
-function renderTplCards(){
-  $("tplCards").innerHTML=tplData[curCat].map(t=>`
-    <div class="tpl-card" onclick="useTpl('${t[1]}')">
-      <div class="ic">${t[0]}</div>
-      <div class="nm">${t[1]} ${t[3]?`<span class="${t[3]==="NEW"?"nw":"free"}">${t[3]}</span>`:""}</div>
-      <div class="ds">${t[2]}</div>
-    </div>`).join("");
-}
-function useTpl(name){ closeAll(); toast(`已使用「${name}」模板`); openRecord(); }
-
-/* ============ 录音 ============ */
-let recTimer=null, recSec=0;
-function openRecord(){
-  $("maskRec").classList.remove("hidden");
-  const wave=$("recWave"); wave.innerHTML="";
-  for(let i=0;i<28;i++){ const b=document.createElement("div"); b.className="rec-bar";
-    b.style.animationDelay=(i*0.07)+"s"; wave.appendChild(b); }
-  recSec=0; $("recTime").textContent="00:00"; $("recFallback").innerHTML="";
-  recTimer=setInterval(()=>{ recSec++; $("recTime").textContent=fmtShort(recSec); },1000);
-}
-function stopRec(save){
-  clearInterval(recTimer);
-  $("maskRec").classList.add("hidden");
-  if(save){
-    toast("实时录音转写需接入麦克风采集，当前版本请使用「导入文件」进行真实转写");
-  }
-}
-function closeAll(){ $("maskTpl").classList.add("hidden"); }
+/* 模板套用 / 实时录音入口已移除：页面无对应 DOM，原函数也没有任何调用者，属于悬空死代码。 */
 
 /* ============ 导入真实音视频（支持真实转写） ============ */
 function importFile(){ $("fileInput").value=""; $("fileInput").click(); }
@@ -771,6 +719,8 @@ function addDocFromMedia(file, opts){
       time:nowStr(), dur, size:(file.size/1048576).toFixed(1)+" MB",
       src:"upload", by:"我", me:true, shared:false,
       mediaUrl:url, mediaBlob:file, hasMedia:true, isVideo, realResult:null, frames:null, folderId:curFolderId,
+      /* 链接 / 监听目录导入时，服务端磁盘上已有这份文件：记下 /media/<key>，转写直接复用，不再回传 */
+      serverMedia: opts.serverMedia || null,
     };
     docs.unshift(doc); renderList();
     saveDoc(doc);   /* 立即持久化（含原始媒体文件，刷新后可恢复） */
@@ -788,17 +738,57 @@ function extractUrl(t){
   return m ? m[0] : "";
 }
 /* 贴入整段分享文案时立即替换成识别出的纯链接，所见即所得 */
-function onUrlInput(){
-  const el = $("urlInput"); if(!el) return;
+function normalizeUrlInput(id){
+  const el = $(id); if(!el) return;
   const raw = el.value;
-  if(raw === (el.__shownUrl || "")) return;   /* 自己替换触发的 input 事件，跳过 */
+  if(raw === (el.__shownUrl || "")) { updateSiteHint(id); return; }   /* 自己替换触发的 input 事件，跳过 */
   const u = extractUrl(raw);
   if(u && u !== raw.trim()){
     el.value = u; el.__shownUrl = u;
     toast("已识别链接：" + u, 3000);
   }
+  updateSiteHint(id);
 }
-function openUrlImport(){ $("urlInput").value=""; try { const s = localStorage.getItem("dlCookieSource")||""; if($("urlCookie")) $("urlCookie").value = s; } catch(e){} const bb=$("btnOpenBrowser"); if(bb) bb.style.display = IS_ELECTRON ? "inline-block" : "none"; $("maskUrl").classList.remove("hidden"); setTimeout(()=>$("urlInput").focus(),50); }
+function onUrlInput(){ normalizeUrlInput("urlInput"); }
+function onSaveUrlInput(){ normalizeUrlInput("saveUrlInput"); }
+
+/* ---------- 三类站点提示：与服务端共用 web/sites.js 的识别规则 ---------- */
+let _proxyConfigured = null;
+async function refreshProxyState(){
+  try{
+    const r = await fetch(apiUrl("/api/ytdlp/proxy"), { headers: apiHeaders() });
+    if(r.ok){ const j = await r.json(); _proxyConfigured = !!j.configured; }
+  }catch(e){}
+  updateSiteHint("urlInput"); updateSiteHint("saveUrlInput");
+}
+function updateSiteHint(id){
+  const el = $(id);
+  const hint = $(id === "urlInput" ? "urlSiteHint" : "saveSiteHint");
+  if(!hint) return;
+  const raw = (el && el.value) || "";
+  const u = extractUrl(raw) || raw.trim();
+  const S = window.AITJ_SITES;
+  if(!u || !/^https?:\/\//i.test(u) || !S){ hint.style.display="none"; hint.textContent=""; return; }
+  const s = S.detectSite(u);
+  if(s.key === "other"){ hint.style.display="none"; hint.textContent=""; return; }
+  let text = "【" + s.label + "】" + S.tip(s.key);
+  let warn = false;
+  if(s.key === "youtube"){
+    if(_proxyConfigured !== null){
+      text += _proxyConfigured ? "\n当前：已配置下载代理" : "\n当前：尚未配置下载代理，请先在「设置 → 下载代理」填写";
+      warn = !_proxyConfigured;
+    }
+  }
+  if(s.key === "douyin" && !IS_ELECTRON){
+    text += "\n当前是网页版，没有内置浏览器，请确认上方 Cookie 来源已配置。";
+    warn = true;
+  }
+  hint.textContent = text;
+  hint.className = "site-hint" + (warn ? " warn" : "");
+  hint.style.whiteSpace = "pre-line";
+  hint.style.display = "block";
+}
+function openUrlImport(){ $("urlInput").value=""; $("urlInput").__shownUrl=""; try { const s = localStorage.getItem("dlCookieSource")||""; if($("urlCookie")) $("urlCookie").value = s; } catch(e){} const bb=$("btnOpenBrowser"); if(bb) bb.style.display = IS_ELECTRON ? "inline-block" : "none"; $("maskUrl").classList.remove("hidden"); setTimeout(()=>$("urlInput").focus(),50); updateSiteHint("urlInput"); refreshProxyState(); }
 function closeUrlImport(){ $("maskUrl").classList.add("hidden"); }
 async function confirmUrlImport(){
   const raw = $("urlInput").value.trim();
@@ -914,7 +904,134 @@ async function importFromUrl(url, browser){
   const filename = (s.title || "在线视频") + ".mp4";
   const file = new File([blob], filename, { type:"video/mp4" });
   toast("下载完成，开始转写…");
-  addDocFromMedia(file, { name: filename, isVideo:true, desc:"来自在线链接 · AI 转写中…" });
+  addDocFromMedia(file, { name: filename, isVideo:true, desc:"来自在线链接 · AI 转写中…", serverMedia: s.file });
+}
+
+/* ============ 仅下载：贴链接 → 保存到指定文件夹，不建记录、不转写 ============ */
+const SAVE_DIR_KEY = "saveOnlyDir";
+
+function closeSaveOnly(){ const m=$("maskSaveOnly"); if(m) m.classList.add("hidden"); }
+
+function openSaveOnly(){
+  const uEl=$("saveUrlInput"); if(uEl){ uEl.value=""; uEl.__shownUrl=""; }
+  const dir=$("saveDirInput");
+  let saved=""; try { saved=localStorage.getItem(SAVE_DIR_KEY)||""; } catch(e){}
+  if(dir) dir.value=saved;
+  try { const c=localStorage.getItem("dlCookieSource")||""; if($("saveCookie")) $("saveCookie").value=c; } catch(e){}
+  /* 浏览器拿不到本地绝对路径，只有桌面版的 preload 暴露了原生目录框 */
+  const nativePicker = !!(window.api && typeof window.api.chooseDownloadDir === "function");
+  const browse=$("btnChooseSaveDir"); if(browse) browse.style.display = nativePicker ? "" : "none";
+  const hint=$("saveDirHint");
+  if(hint){
+    hint.style.color="#8a9099";
+    hint.textContent = nativePicker
+      ? "点「浏览…」选文件夹，或直接粘贴绝对路径；上次的位置会自动记住。"
+      : "浏览器模式：请粘贴电脑上的绝对路径（例 C:\\Users\\你的名字\\Videos）；上次的位置会自动记住。";
+  }
+  $("maskSaveOnly").classList.remove("hidden");
+  setTimeout(()=>{ if(uEl) uEl.focus(); },50);
+  updateSiteHint("saveUrlInput"); refreshProxyState();
+  (async ()=>{
+    try{
+      const r=await fetch(withToken("/api/download/dir"));
+      if(!r.ok) return;
+      const j=await r.json();
+      if(dir && !dir.value.trim() && j.defaultDir) dir.value=j.defaultDir;
+      checkSaveDir(true);
+    }catch(e){
+      if(hint){ hint.style.color="#e5484d"; hint.textContent="无法连接本机服务，请确认程序已启动"; }
+    }
+  })();
+}
+
+/* silent=true 用于初始化 / 提交前静默校验，避免一打开弹窗就弹一串 toast */
+async function checkSaveDir(silent){
+  const dir=$("saveDirInput"), hint=$("saveDirHint");
+  if(!dir || !hint) return false;
+  try{
+    const r=await fetch(apiUrl("/api/download/dir"), {
+      method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }),
+      body: JSON.stringify({ dir: dir.value.trim() }),
+    });
+    const j=await r.json().catch(()=>({}));
+    if(r.ok && j.ok){
+      dir.value=j.dir;
+      hint.style.color="#28a745";
+      hint.textContent="✓ 位置可用：" + j.dir + (j.isDefault ? "（系统默认下载文件夹）" : "");
+      return true;
+    }
+    hint.style.color="#e5484d";
+    hint.textContent="✕ " + (j.error || "这个位置不可用");
+    if(!silent) toast("保存位置不可用：" + (j.error||""), 4000);
+    return false;
+  }catch(e){
+    hint.style.color="#e5484d";
+    hint.textContent="✕ 无法连接本机服务，请确认程序已启动";
+    if(!silent) toast("无法校验保存位置：" + e.message, 4000);
+    return false;
+  }
+}
+
+async function chooseSaveDir(){
+  if(!(window.api && typeof window.api.chooseDownloadDir === "function")){
+    toast("浏览器模式请在输入框里粘贴绝对路径", 4000); return;
+  }
+  try{
+    const picked=await window.api.chooseDownloadDir(($("saveDirInput") && $("saveDirInput").value) || "");
+    if(picked){ $("saveDirInput").value=picked; await checkSaveDir(); }
+  }catch(e){ toast("打开文件夹选择框失败：" + e.message, 5000); }
+}
+
+async function confirmSaveOnly(){
+  const raw=(($("saveUrlInput") && $("saveUrlInput").value) || "").trim();
+  const url=extractUrl(raw) || raw;
+  if(!url || !/^https?:\/\//i.test(url)){ toast("请输入视频链接（可直接粘贴整段分享文案）"); return; }
+  if(!(await checkSaveDir(true))){ toast("保存位置不可用，请先修改文件夹"); return; }
+  const dir=(($("saveDirInput") && $("saveDirInput").value) || "").trim();
+  const browser=(($("saveCookie") && $("saveCookie").value) || "");
+  try{ localStorage.setItem("dlCookieSource", browser); localStorage.setItem(SAVE_DIR_KEY, dir); }catch(e){}
+  closeSaveOnly();
+  saveOnlyFromUrl(url, browser, dir);
+}
+
+async function saveOnlyFromUrl(url, browser, dir){
+  showDlProg("正在解析链接…");
+  let j;
+  try{
+    const r=await fetch(apiUrl("/api/download"), {
+      method:"POST", headers: apiHeaders({ "Content-Type":"application/json" }),
+      body: JSON.stringify({ url, browser: browser || "", mode:"save", dir }),
+    });
+    const ct=r.headers.get("content-type") || "";
+    if(ct.indexOf("json") < 0) throw new Error(isNativeApp() ? "未连接到电脑：点右上角设置 → 「自动寻找电脑」" : "服务返回异常");
+    j=await r.json();
+    if(!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    if(j.mode !== "save") throw new Error("服务端未进入仅下载模式，请重启程序后重试");
+  }catch(e){ hideDlProg(); toast("无法开始下载：" + e.message, 5000); return; }
+  setDlProg("准备保存到：" + (j.dir || dir), 2);
+  const s=await pollDownload(j.job);
+  if(s.status==="error"){ hideDlProg(); toast("下载失败：" + (s.error || "未知错误"), 6000); return; }
+  hideDlProg();
+  /* 这里刻意不 fetch /media、不 addDocFromMedia、不抽关键帧、不创建转写任务 */
+  try{ localStorage.setItem(SAVE_DIR_KEY, s.dir || dir); }catch(e){}
+  showSaveDone(s.savedName || "视频", s.savedPath || s.dir || dir);
+}
+
+function showSaveDone(name, fullPath){
+  if($("saveDoneName")) $("saveDoneName").textContent=name;
+  if($("saveDonePath")) $("saveDonePath").textContent=fullPath;
+  const m=$("maskSaveDone"); if(m) m.classList.remove("hidden");
+}
+function closeSaveDone(){ const m=$("maskSaveDone"); if(m) m.classList.add("hidden"); }
+async function copySavePath(){
+  const el=$("saveDonePath"); const t=(el && el.textContent) || "";
+  if(!t) return;
+  try{ await navigator.clipboard.writeText(t); toast("路径已复制"); return; }catch(e){}
+  try{
+    const r=document.createRange(); r.selectNodeContents(el);
+    const sel=window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    document.execCommand("copy"); toast("路径已复制");
+  }catch(e){ toast("复制失败，请手动选中路径复制"); }
 }
 
 /* ---------- 图文转写：抓取视频关键帧 ---------- */
@@ -996,22 +1113,8 @@ async function processImported(file, doc){
       saveDoc(doc);   /* 关键帧抓取后持久化 */
     } catch(e){ doc.frames = null; toast("关键帧抓取失败（"+e.message+"），仅做纯文字转写"); }
   }
-  const cfg = getCfg();
-  if(cfg && cfg.baseURL){ await runRealTranscribe(file, doc, cfg); }
-  else { showNotConfigured(); }
-}
-
-function showNotConfigured(){
-  /* 未配置转写接口：不填充任何假数据，明确提示 */
-  stopProcTimer();
-  $("pane-transcript").innerHTML = `<div style="text-align:center;color:#9aa0a8;padding:60px 0;font-size:14px;line-height:2">
-    未配置转写接口<br>
-    <span style="font-size:13px">请点击右上角 ⚙ 配置接口地址后再导入文件<br>
-    本地大模型接口地址：<b style="color:#5b6169">http://127.0.0.1:8000/v1</b>（API Key 留空）</span>
-  </div>`;
-  renderMinutes();
-  $("qaThreads").innerHTML = "";
-  toast("未配置转写接口，请点击右上角 ⚙ 配置");
+  /* getCfg() 总会回退到本地大模型默认配置，「未配置」分支不可达，已移除 */
+  await runRealTranscribe(file, doc, getCfg());
 }
 
 /* ---------- 手机 App 连接电脑服务器的地址 ----------
@@ -1405,9 +1508,26 @@ async function aiStatus(force){
   if(_aiStatus && !force) return _aiStatus;
   try {
     const r = await fetch(withToken("/api/ai/status"));
-    if(r.ok){ _aiStatus = await r.json(); _aiStatusKnown = true; }
-  } catch(e){}
+    if(r.ok){ _aiStatus = await r.json(); _aiStatusKnown = true; applyAiBadge(_aiStatus); }
+  } catch(e){ applyAiBadge(null); }
   return _aiStatus || { enabled:false };
+}
+/* AI 问答区的标签只显示服务端返回的真实模型名；未配置 / 服务不可达时如实说明 */
+function applyAiBadge(st){
+  const b = $("qaModelBadge"); if(!b) return;
+  b.classList.add("local");
+  if(!st){ b.textContent = "AI 服务未连接"; return; }
+  if(st.enabled){ b.textContent = st.model || "已配置大模型"; b.classList.remove("local"); }
+  else b.textContent = "本地关键词检索";
+}
+/* 版本号以 package.json 为单一事实来源，不再在页面里硬编码 */
+async function loadAppVersion(){
+  const el = $("appVersionText"); if(!el) return;
+  try {
+    const r = await fetch(apiUrl("/api/version"), { headers: apiHeaders() });
+    const j = await r.json().catch(() => ({}));
+    el.textContent = r.ok && j.version ? ("App 版本 v" + j.version) : "App 版本未知";
+  } catch(e){ el.textContent = "App 版本未知（服务未连接）"; }
 }
 async function loadAiSettings(){
   const row = $("aiCfgRow"); if(!row) return;
@@ -1532,6 +1652,8 @@ async function refreshModelChip(){
   if(!s) return setModelChip("bad", "服务不可达", "网页代理没有响应，请重新双击 START.bat");
   if(!s.reachable) return setModelChip("bad", "模型未启动", "本机模型服务（端口 8000）未运行：转写会失败，可重新双击 START.bat");
   if(s.failed) return setModelChip("bad", "模型加载失败", s.error || s.msg || "模型加载失败");
+  if(s.degraded) return setModelChip("bad", "模型推理异常",
+    "最近一次转写推理失败（累计 " + (s.failCount || 0) + " 次）：" + (s.error || "未知原因") + "\n重新双击 START.bat 可重启模型服务");
   if(s.ready) return setModelChip("ok", "模型就绪", "本机 MOSS 模型已就绪，导入即可真实转写");
   setModelChip("busy", "模型加载中 " + (s.percent || 0) + "%", s.msg || "模型正在加载");
 }
@@ -1653,7 +1775,7 @@ async function ingestFromServerUrl(name, url){
     const ext = (name.match(/\.[^.]+$/) || [".mp4"])[0].toLowerCase();
     const isVideo = /\.(mp4|m4v|mov|mkv|webm|avi|flv|wmv)$/i.test(name);
     const file = new File([blob], name, { type: (isVideo ? "video/" : "audio/") + ext.slice(1) });
-    addDocFromMedia(file, { name, isVideo, desc:"📥 自动导入 · AI 转写中…" });
+    addDocFromMedia(file, { name, isVideo, desc:"📥 自动导入 · AI 转写中…", serverMedia: url });
   }catch(e){ toast("自动导入失败（"+name+"）："+e.message); }
 }
 
@@ -1822,7 +1944,6 @@ async function localTranscribe(file, doc, cfg){
     applySeg(j, i*SEG_SEC);
   }
   delete doc.segCache;   /* 全部完成，清掉检查点 */
-      delete doc.segCache;   /* 全部完成，清掉检查点 */
       return { text:textAll.trim(), segments: anySeg ? segsAll : null };
 }
 
@@ -1837,18 +1958,35 @@ async function uploadForJob(file){
   if(!r.ok) throw new Error(j.error || ("上传失败 HTTP " + r.status));
   return j.key;
 }
-async function runServerJob(doc, file, cfg){
-  clearPageTask();          /* 交给服务端跑，任务条用服务端那一行，别重复显示 */
-  const key = await uploadForJob(file);
+async function createServerJob(doc, media, cfg, file){
   const r = await fetch(apiUrl("/api/jobs/transcribe"), {
     method: "POST", headers: apiHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ media: key, config: cfg, title: doc.name || file.name }),
+    body: JSON.stringify({ media, config: cfg, title: doc.name || file.name }),
   });
   const j = await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(j.error || ("创建任务失败 HTTP " + r.status));
-  doc.jobId = j.job;
+  return j.job;
+}
+async function runServerJob(doc, file, cfg){
+  clearPageTask();          /* 交给服务端跑，任务条用服务端那一行，别重复显示 */
+  let jobId = null;
+  /* 链接 / 监听目录导入：文件本来就在服务端磁盘上，直接用 /media/<key> 提交任务，
+     省掉「浏览器 Blob → /api/upload → 再落一份磁盘」的整段回传（对齐 Android 原生版）。 */
+  if(doc.serverMedia){
+    try { jobId = await createServerJob(doc, doc.serverMedia, cfg, file); }
+    catch(e){ toast("服务端媒体登记已失效，改用本地副本提交…"); }
+  }
+  if(!jobId){
+    const key = await uploadForJob(file);   /* 本地选文件，或媒体 key 过期时的回退 */
+    jobId = await createServerJob(doc, key, cfg, file);
+  }
+  doc.jobId = jobId;
+  await saveDoc(doc);       /* jobId 落盘，刷新后可恢复任务 */
   for(;;){
-    const st = await (await fetch(withToken("/api/jobs/status?job=" + encodeURIComponent(j.job)))).json();
+    const resp = await fetch(withToken("/api/jobs/status?job=" + encodeURIComponent(jobId)));
+    const st = await resp.json().catch(()=>({}));
+    /* 任务表是进程内的：电脑重启后服务端回 404，原来会一直空转轮询，这里明确报错 */
+    if(!resp.ok) throw new Error(st.error || "服务端任务已丢失（电脑可能已重启）");
     if(st.status === "done") return st.result;
     if(st.status === "error") throw new Error(st.error || "服务端转写失败");
     setProcStep(st.stage || "服务端转写中…",
@@ -1856,7 +1994,7 @@ async function runServerJob(doc, file, cfg){
       + "<br>任务在服务端执行，切换页面或最小化不会中断");
     setProcPct(st.percent);
     if(transcribeAbort){
-      try { await fetch(apiUrl("/api/jobs/cancel"), { method:"POST", headers: apiHeaders({"Content-Type":"application/json"}), body: JSON.stringify({ job: j.job }) }); } catch(e){}
+      try { await fetch(apiUrl("/api/jobs/cancel"), { method:"POST", headers: apiHeaders({"Content-Type":"application/json"}), body: JSON.stringify({ job: jobId }) }); } catch(e){}
       throw new Error("已中止");
     }
     await sleep(1500);
@@ -1889,6 +2027,7 @@ async function runRealTranscribe(file, doc, cfg){
     }
     curTranscript = transcriptFromAPI(doc.realResult, doc.dur);
     renderSpeakerTrack();
+    doc.jobLost = false;   /* 本轮已成功转写，清掉重启恢复时的中断标记 */
     doc.desc = "真实转写完成 · " + ((doc.realResult.text||"").slice(0,42)) + "…";
     renderList();
     saveDoc(doc);   /* 转写结果持久化 */
@@ -1921,11 +2060,11 @@ async function runRealTranscribe(file, doc, cfg){
 async function retryTranscribe(){
   if(!curDoc) return;
   const cfg = getCfg();
-  if(!cfg || !cfg.baseURL){ showNotConfigured(); return; }
   if(!curDoc.mediaBlob){
     toast("原媒体已清理，无法继续转写，请重新导入该文件");
     return;
   }
+  curDoc.jobLost = false;   /* 用户主动重试，清掉中断标记 */
   showProcessingUI("继续转写…", "已完成的分段将自动跳过");
   await runRealTranscribe(curDoc.mediaBlob, curDoc, cfg);
 }
@@ -2046,6 +2185,75 @@ function finishProcessing(real){
   genMinutes();     /* 配了大模型就顺手生成纪要；没配则安静地留本地简版 */
 }
 
+/* ============ 重启恢复：把服务端任务状态同步回本地记录 ============
+   服务端已把任务结果落盘；PC 端以前只存 jobId，刷新后既不查也不显示，
+   于是「任务其实跑完了，界面还停在 AI 转写中」。这里补上这一环。 */
+const resumedJobs = new Set();
+let resumeTicker = null, resumeBusy = false;
+function trackJob(doc){
+  if(!doc || !doc.jobId || doc.realResult || resumedJobs.has(doc.jobId)) return;
+  resumedJobs.add(doc.jobId);
+  if(!resumeTicker) resumeTicker = setInterval(pollResumedJobs, 1500);
+}
+function resumeInterruptedJobs(){
+  docs.filter(d => d.jobId && !d.realResult).forEach(trackJob);
+  if(resumedJobs.size) pollResumedJobs();   /* 立刻查一次，不必等 1.5 秒 */
+}
+async function pollResumedJobs(){
+  if(resumeBusy) return;
+  resumeBusy = true;
+  try {
+    for(const id of Array.from(resumedJobs)){
+      const d = docs.find(x => x.jobId === id);
+      if(!d || d.realResult){ resumedJobs.delete(id); continue; }
+      try {
+        const r = await fetch(withToken("/api/jobs/status?job=" + encodeURIComponent(id)));
+        const st = await r.json().catch(()=>({}));
+        if(r.ok && st.status === "done" && st.result){
+          applyRecoveredResult(d, st.result);
+          resumedJobs.delete(id);
+        } else if(!r.ok || st.status === "error"){
+          markJobLost(d, st.error || "服务端任务已丢失（电脑可能已重启）");
+          resumedJobs.delete(id);
+        }
+      } catch(e){ /* 服务尚未启动：保留在集合里，下次继续查 */ }
+    }
+  } finally { resumeBusy = false; }
+  if(!resumedJobs.size && resumeTicker){ clearInterval(resumeTicker); resumeTicker = null; }
+}
+function applyRecoveredResult(d, result){
+  d.realResult = result;
+  d.desc = "真实转写完成 · " + ((result.text||"").slice(0,42)) + "…";
+  d.jobLost = false;
+  saveDoc(d);
+  renderList();
+  if(curDoc && curDoc.id === d.id){
+    curTranscript = transcriptFromAPI(result, d.dur);
+    renderSpeakerTrack();
+    renderTranscript(""); renderMinutes();
+    toast("已取回上次未同步的转写结果");
+  }
+}
+function markJobLost(d, msg){
+  if(d.jobLost) return;
+  d.jobLost = true;
+  d.jobLostMsg = msg;
+  d.desc = "转写未完成 · " + String(msg).slice(0, 40);
+  saveDoc(d);
+  renderList();
+  if(curDoc && curDoc.id === d.id) showJobLostPanel(d);
+}
+function showJobLostPanel(d){
+  stopProcTimer();
+  $("pane-transcript").innerHTML = `<div style="text-align:center;color:#8a6d00;padding:60px 0;font-size:14px;line-height:2">
+    上次的转写任务未完成<br>
+    <span style="font-size:13px;color:#9aa0a8">${esc(d.jobLostMsg || "电脑可能在转写途中重启过")}<br>结果没有保留，也不会填充演示数据</span>
+    <div style="margin-top:16px"><button class="btn-record" style="height:36px;padding:0 22px;font-size:13px;width:auto" onclick="retryTranscribe()">重新转写</button></div>
+  </div>`;
+  renderMinutes();
+  $("qaThreads").innerHTML = "";
+}
+
 /* ============ 初始化：从本地恢复历史记录 + 文件夹 ============ */
 (async function init(){
   try {
@@ -2083,6 +2291,9 @@ function finishProcessing(real){
   startModelChip();
   startTaskBar();
   loadWatchConfig();
+  aiStatus(true);       /* 刷新 AI 问答区模型标签：真实模型名 / 本地检索 / 服务未连接 */
+  loadAppVersion();     /* 版本号取自服务端 package.json */
+  resumeInterruptedJobs();  /* 按 jobId 回查服务端：取回已完成结果 / 标记中断任务 */
   /* 手机 App 启动即自动连电脑：先验已存地址/Tailscale，再扫描当前网段；找不到才弹设置 */
   if (isNativeApp()) {
     setTimeout(async () => {

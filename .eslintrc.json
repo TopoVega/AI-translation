@@ -15,5 +15,11 @@
     "no-empty": ["warn", { "allowEmptyCatch": true }],
     "no-console": "off",
     "no-useless-escape": "warn"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["web/app.js", "web/mobile-app.js"],
+      "rules": { "no-unused-vars": "off" }
+    }
+  ]
 }

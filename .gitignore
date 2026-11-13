@@ -36,6 +36,9 @@ model/moss_server.log
 .ytdlp-proxy.txt
 # AI 结果缓存与用量计数（含转写文本摘要，不入库）
 .ai-state.json
+# 服务端媒体登记 / 任务结果（含转写文本，不入库）
+.server-state.json
+.server-state.json.tmp
 
 # ---------- 系统 ----------
 .DS_Store
@@ -45,4 +48,11 @@ Thumbs.db
 .downloads/
 
 # ---------- 助手工作区状态 ----------
+.workbuddy/
 .workbuddy-ai/
+
+# ---------- 本机临时调试产物（不入库） ----------
+.after3.json
+.minout2.json
+.tmp-firewall.cmd
+.trae-html-share-packages/

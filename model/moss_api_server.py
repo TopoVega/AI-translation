@@ -36,12 +36,15 @@ logging.basicConfig(
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 
 app = FastAPI(title="MOSS-Transcribe-Diarize (OpenAI-compatible)")
+# 只绑回环，且唯一的调用方是本机 Node 代理（服务端 fetch 不带 Origin）。
+# 原先 allow_origins=["*"] 等于允许本机任意网页直接触发 GPU 推理，这里收敛到本机页面来源。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=["http://127.0.0.1:3210", "http://localhost:3210"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
@@ -66,6 +69,8 @@ _state = {
     "phase": "starting", "msg": _PHASES["starting"][3],
     "base": 0, "ceiling": 8, "expect": 6.0, "t_start": time.time(),
     "ready": False, "failed": False, "error": "",
+    # degraded：模型已加载，但最近一次推理失败。接口还活着，却不能如实交付转写结果。
+    "degraded": False, "fail_count": 0, "last_fail_at": 0.0, "last_ok_at": 0.0,
 }
 
 
@@ -86,8 +91,28 @@ def _mark_failed(exc):
                   error=str(exc).strip()[:300] or exc.__class__.__name__)
 
 
+def _mark_degraded(exc):
+    """推理失败时回写状态。
+
+    历史上这里只写日志再抛 500，_state 仍停在 ready=True：状态灯显示「模型就绪」，
+    但每次转写都在失败，这就是「接口活着、转写 500」的假死现象。"""
+    detail = str(exc).strip()[:300] or exc.__class__.__name__
+    _state.update(degraded=True, error=detail,
+                  msg="模型推理异常（最近一次转写失败）",
+                  fail_count=_state.get("fail_count", 0) + 1,
+                  last_fail_at=time.time())
+
+
+def _mark_healthy():
+    """一次成功推理即可自愈；累计失败次数保留，便于事后排查。"""
+    if not _state["degraded"]:
+        return
+    _state.update(degraded=False, error="", msg="模型就绪", last_ok_at=time.time())
+
+
 def _snapshot():
-    """对外进度快照：只暴露前端需要的字段，percent 单调不回退。"""
+    """对外进度快照：只暴露前端需要的字段，percent 单调不回退。
+    ready 表示「当前真的能转写」，不是「模型对象被加载过」。"""
     if _state["ready"]:
         percent = 100
     elif _state["failed"]:
@@ -96,8 +121,11 @@ def _snapshot():
         base, ceiling, expect = _state["base"], _state["ceiling"], _state["expect"]
         frac = 0.92 if expect <= 0 else min(0.92, (time.time() - _state["t_start"]) / expect)
         percent = int(min(ceiling, base + (ceiling - base) * frac))
+    healthy = bool(_state["ready"] and not _state["failed"] and not _state["degraded"])
     return {"percent": percent, "phase": _state["phase"], "msg": _state["msg"],
-            "ready": _state["ready"], "failed": _state["failed"], "error": _state["error"]}
+            "ready": healthy, "failed": _state["failed"], "error": _state["error"],
+            "degraded": _state["degraded"], "fail_count": _state["fail_count"],
+            "last_fail_at": _state["last_fail_at"]}
 
 
 def _log(msg):
@@ -164,10 +192,23 @@ def _parse_segments(text):
 
 @app.get("/health")
 def health():
-    """健康检查：模型是否已加载就绪（START.bat 靠 ready 判断）"""
+    """健康检查：ready = 现在可以转写；推理失败后 degraded=True，不再谎报就绪。"""
     snap = _snapshot()
-    return {"ready": _model is not None,
+    return {"ready": snap["ready"], "degraded": snap["degraded"],
+            "failed": snap["failed"], "error": snap["error"],
             "progress": {"percent": snap["percent"], "msg": snap["msg"]}}
+
+
+@app.get("/health/plain")
+def health_plain():
+    """给 START.bat 用的纯文本状态，省得批处理拿 findstr 去猜 JSON 里的 true/false。"""
+    if _state["failed"]:
+        return PlainTextResponse("FAILED")
+    if _state["degraded"]:
+        return PlainTextResponse("DEGRADED")
+    if _state["ready"]:
+        return PlainTextResponse("READY")
+    return PlainTextResponse("LOADING")
 
 
 @app.get("/progress")
@@ -213,8 +254,10 @@ def transcribe(
         )
         text = result.get("text") if isinstance(result, dict) else str(result)
         _log(f"[MOSS] 完成，耗时 {time.time() - t0:.1f}s · 转写 {len(text)} 字符")
+        _mark_healthy()
     except Exception as e:
         _log(f"[MOSS] 转写失败: {e}\n{traceback.format_exc()}")
+        _mark_degraded(e)
         raise HTTPException(status_code=500, detail=f"转写失败: {e}")
     finally:
         try:

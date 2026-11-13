@@ -13,5 +13,7 @@ contextBridge.exposeInMainWorld('api', {
   // 截获过程进度 {text, pct}
   onCaptureStatus: (cb) => ipcRenderer.on('capture-status', (_e, data) => cb(data)),
   // 自动截获完成 {url, name}，主界面弹"是否开始转写"
-  onCaptureReady: (cb) => ipcRenderer.on('capture-ready', (_e, data) => cb(data))
+  onCaptureReady: (cb) => ipcRenderer.on('capture-ready', (_e, data) => cb(data)),
+  // 「仅下载」选保存位置：调系统原生目录选择框，返回绝对路径；取消返回空串
+  chooseDownloadDir: (current) => ipcRenderer.invoke('choose-download-dir', current || '')
 });

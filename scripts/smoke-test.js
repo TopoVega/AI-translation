@@ -80,6 +80,8 @@ function startServer(env) {
     /* 下载代理同理：不隔离就会读写到开发机那份真代理配置上 */
     AI_TINGJI_YTDLP_PROXY_FILE: path.join(home, `proxy-${uniq}.txt`),
     AI_TINGJI_YTDLP_PROXY: '',
+    /* 服务端媒体登记 / 任务状态也独占一份，测试不会写脏开发机的 .server-state.json */
+    AI_TINGJI_SERVER_STATE: path.join(home, `server-state-${uniq}.json`),
   };
   const p = spawn(process.execPath, [path.join(root, 'web', 'server.js')], {
     cwd: root, env: Object.assign({}, process.env, base, env), stdio: 'ignore',
@@ -167,6 +169,16 @@ function notBoundOnLan(ip) {
   });
   const up = await r.json().catch(() => ({}));
   check('上传成功并返回 key', r.status === 200 && !!up.key, JSON.stringify(up));
+  /* 媒体流 Range：异常区间以前会算出负 Content-Length，直接把响应挂掉 */
+  const badRange = await fetch(`${BASE}/media/${up.key}`, { headers: { Range: 'bytes=99999-1' } });
+  check('非法 Range（start>end）返回 416', badRange.status === 416, String(badRange.status));
+  const okRange = await fetch(`${BASE}/media/${up.key}`, { headers: { Range: 'bytes=0-9' } });
+  check('合法 Range 仍返回 206 且 Content-Range 正确',
+    okRange.status === 206 && okRange.headers.get('content-range') === `bytes 0-9/${wav.length}`,
+    `${okRange.status} ${okRange.headers.get('content-range')}`);
+  const ver = await (await fetch(`${BASE}/api/version`)).json();
+  check('版本号取自 package.json，不再是页面硬编码的 v2.0',
+    ver.ok === true && ver.version === require(path.join(root, 'package.json')).version, JSON.stringify(ver));
   const cfg = { baseURL: `http://127.0.0.1:${UPSTREAM}/v1`, model: 'fake' };
   const mk = (title) => fetch(`${BASE}/api/jobs/transcribe`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -519,7 +531,8 @@ function notBoundOnLan(ip) {
 
   console.log('\n[8.8] AI 配置写入与「仅本机」限制');
   srv.kill(); await sleep(500);
-  srv = startServer({ HOST: '0.0.0.0' });
+  /* 开一个令牌，才能验证 Key 同步端点不再对「同网段任意设备」敞开 */
+  srv = startServer({ HOST: '0.0.0.0', AI_TINGJI_TOKEN: 'smoke-lan-token' });
   await waitUp();
   const cfgRes = await fetch(`${BASE}/api/ai/config`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -559,9 +572,11 @@ function notBoundOnLan(ip) {
     check('手机可问答，且引用同样被校正到真实段起点',
       lanAsk.status === 200 && /\[00:20\]/.test(lanAskJ.answer || '') && lanAskJ.cites[0].at === 20,
       `${lanAsk.status} ${JSON.stringify(lanAskJ).slice(0, 70)}`);
-    /* 手机直连要用的 Key 同步端点：这条会下发凭据，行为必须钉住 */
-    const lanKey = await (await fetch(`http://${ip}:${PORT}/api/ai/key`)).json();
-    check('手机可取回直连所需的地址与 Key（就是本机写入的那一份）',
+    /* Key 同步端点会下发凭据：无令牌的局域网设备必须被挡住，已配对手机才拿得到 */
+    const lanKeyNoToken = await fetch(`http://${ip}:${PORT}/api/ai/key`);
+    check('局域网无令牌不得取走大模型 Key → 403', lanKeyNoToken.status === 403, String(lanKeyNoToken.status));
+    const lanKey = await (await fetch(`http://${ip}:${PORT}/api/ai/key?token=smoke-lan-token`)).json();
+    check('已配对手机（带有效令牌）可取回直连所需的地址与 Key（就是本机写入的那一份）',
       lanKey.ok === true && lanKey.key === 'k1' && lanKey.base.includes(String(LLM)),
       `base=${lanKey.base} keyLen=${(lanKey.key || '').length}`);
   }
@@ -704,6 +719,113 @@ function notBoundOnLan(ip) {
   check('找不到源码树时也不返回 asar 内的只读路径',
     !/app\.asar/.test(orphan) && fs.existsSync(orphan), orphan);
   fs.rmSync(asarFix, { recursive: true, force: true });
+
+  console.log('\n[13] 仅下载（不转写）：保存位置校验与桌面版目录框');
+  const dd = require(path.join(root, 'web', 'download-dir.js'));
+  const yt2 = require(path.join(root, 'web', 'ytdlp.js'));
+  const vm = require('vm');
+  const tmpDir = path.join(os.tmpdir(), `aitj-save-${PORT}`);
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const customDir = path.join(tmpDir, '视频');
+
+  check('默认保存位置是系统 Downloads', dd.defaultDownloadDir() === path.join(os.homedir(), 'Downloads'));
+  const okDir = dd.resolveDir(customDir);
+  check('自定义目录自动创建且探针文件已清理',
+    okDir.ok && okDir.dir === customDir && fs.readdirSync(customDir).length === 0, JSON.stringify(okDir));
+  check('相对路径被拒绝', !dd.resolveDir('Videos').ok);
+  check('系统目录被拒绝', !dd.resolveDir(path.join((process.env.SystemDrive || 'C:') + '\\', 'Windows')).ok);
+  fs.writeFileSync(path.join(customDir, '旧片.mp4'), 'x');
+  const snap2 = dd.snapshot(customDir);
+  fs.writeFileSync(path.join(customDir, '新片.mp4'), 'y');
+  check('只认本次新增的成品，不误认用户旧文件', path.basename(dd.findSavedFile(customDir, snap2)) === '新片.mp4');
+  check('没有新增时返回空（不猜）', dd.findSavedFile(customDir, dd.snapshot(customDir)) === '');
+  check('仅下载输出模板带视频标题', dd.outputTemplate(customDir, true).endsWith('%(title)s-%(id)s.%(ext)s'));
+  check('原导入链路仍用 id 命名', dd.outputTemplate(customDir, false).endsWith('%(id)s.%(ext)s'));
+  check('仅下载去掉 --restrict-filenames（保留中文名）',
+    !yt2.buildArgs({ mode: 'download', url: 'u', outTpl: 't', ffmpegDir: 'f', noRestrict: true }).includes('--restrict-filenames'));
+  check('原转写流程仍带 --restrict-filenames',
+    yt2.buildArgs({ mode: 'download', url: 'u', outTpl: 't', ffmpegDir: 'f' }).includes('--restrict-filenames'));
+
+  /* preload 直接用 vm 加载，注入假的 electron，验证目录框真的能被调用 */
+  let api = null;
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'electron', 'preload.js'), 'utf8'), {
+    check,
+    require(n) {
+      if (n !== 'electron') throw new Error('unexpected require: ' + n);
+      return {
+        contextBridge: { exposeInMainWorld: (_k, v) => { api = v; } },
+        ipcRenderer: {
+          on() {}, send() {},
+          invoke: async (ch, arg) => {
+            check('目录框 IPC 通道名与当前路径', ch === 'choose-download-dir' && arg === customDir);
+            return 'D:\\视频';
+          },
+        },
+      };
+    },
+  });
+  check('桌面版暴露 chooseDownloadDir', typeof api.chooseDownloadDir === 'function');
+  check('原生目录框返回绝对路径', (await api.chooseDownloadDir(customDir)) === 'D:\\视频');
+  const mainSrc = fs.readFileSync(path.join(root, 'electron', 'main.js'), 'utf8');
+  check('主进程注册了同名 handle', /ipcMain\.handle\(\s*['"]choose-download-dir['"]/.test(mainSrc));
+
+  srv.kill(); await sleep(400);
+  srv = startServer({});
+  check('重启干净服务用于目录接口验证', await waitUp());
+  const gd = await (await fetch(`${BASE}/api/download/dir`)).json();
+  check('GET /api/download/dir 返回系统下载目录',
+    gd.defaultDir === path.join(os.homedir(), 'Downloads'), JSON.stringify(gd));
+  const pd = await fetch(`${BASE}/api/download/dir`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: customDir }),
+  });
+  const pdj = await pd.json();
+  check('POST 合法目录返回 ok + 绝对路径', pd.status === 200 && pdj.ok === true && pdj.dir === customDir, JSON.stringify(pdj));
+  const pr = await fetch(`${BASE}/api/download/dir`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dir: '相对路径' }),
+  });
+  check('POST 相对路径返回 400', pr.status === 400);
+  const bs = await fetch(`${BASE}/api/download`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://example.com/v', mode: 'save', dir: '相对路径' }),
+  });
+  const bsj = await bs.json();
+  check('仅下载 + 非法目录在启动 yt-dlp 之前就拒绝',
+    bs.status === 400 && /保存位置不可用/.test(bsj.error), JSON.stringify(bsj));
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  console.log('\n[14] 三类站点：识别 / 代理策略 / 报错归类');
+  const siteMod = require(path.join(root, 'web', 'sites'));
+  const ytdlpMod = require(path.join(root, 'web', 'ytdlp'));
+  check('B站 + b23.tv 短链归为境内',
+    siteMod.detectSite('https://www.bilibili.com/video/BV1').key === 'bilibili' &&
+    siteMod.detectSite('https://b23.tv/abc').domestic === true);
+  check('YouTube + youtu.be 短链归为境外',
+    siteMod.detectSite('https://www.youtube.com/watch?v=x').key === 'youtube' &&
+    siteMod.detectSite('https://youtu.be/x').domestic === false);
+  check('抖音 + v.douyin.com / iesdouyin.com 短链归为境内',
+    ['https://www.douyin.com/video/1', 'https://v.douyin.com/a/', 'https://www.iesdouyin.com/share/video/1/']
+      .every(u => siteMod.detectSite(u).key === 'douyin' && siteMod.detectSite(u).domestic === true));
+  check('形似域名不误判', siteMod.detectSite('https://evil-bilibili.com/v').key === 'other');
+  check('境内 → direct / 境外 → auto',
+    siteMod.proxyPolicy(siteMod.detectSite('https://b23.tv/x')) === 'direct' &&
+    siteMod.proxyPolicy(siteMod.detectSite('https://youtu.be/x')) === 'auto');
+  const pArgs = ytdlpMod.buildArgs({ mode: 'probe', url: 'https://b23.tv/x', nodePath: process.execPath,
+    proxyPolicy: 'direct', proxy: 'http://127.0.0.1:9' });
+  check('direct 显式传 --proxy ""（不被系统代理变量带偏）',
+    pArgs[pArgs.indexOf('--proxy') + 1] === '');
+  check('auto 使用配置好的代理',
+    ytdlpMod.buildArgs({ mode: 'probe', url: 'https://youtu.be/x', nodePath: process.execPath,
+      proxyPolicy: 'auto', proxy: 'http://127.0.0.1:9' }).includes('http://127.0.0.1:9'));
+  check('抖音 cookie 错误给专属提示',
+    /内置浏览器/.test(ytdlpMod.classifyError('Fresh cookies are needed', { site: 'douyin' }).message));
+  check('YouTube 网络错误提示配代理',
+    /YouTube/.test(ytdlpMod.classifyError('Unable to connect to proxy', { site: 'youtube' }).message));
+  const htmlSrc = fs.readFileSync(path.join(root, 'web', 'index.html'), 'utf8');
+  const srvSrc = fs.readFileSync(path.join(root, 'web', 'server.js'), 'utf8');
+  check('首页引入 /sites.js，两弹窗都有站点提示容器',
+    /<script src="\/sites\.js">/.test(htmlSrc) && htmlSrc.includes('id="urlSiteHint"') && htmlSrc.includes('id="saveSiteHint"'));
+  check('服务端改用统一站点识别，不再硬编码抖音正则',
+    /sites\.detectSite\(cleanUrl\)/.test(srvSrc) && !/douyin\\\.com\|iesdouyin/.test(srvSrc));
 
   srv.kill(); llmSrv.close();
   console.log(`\n结果：${pass} 通过，${fail} 失败\n`);

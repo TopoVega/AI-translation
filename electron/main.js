@@ -111,13 +111,19 @@ function startMoss() {
   });
 }
 
-/* 手机连接模式（局域网 / Tailscale 远程）——内置常开，无需任何开关：
+/* 手机连接模式（局域网 / Tailscale 远程）——桌面版默认开启，可显式关闭：
    · 启动时自动绑定 0.0.0.0 并启用令牌鉴权（本机访问免令牌，见 server.js）
    · 令牌首次自动生成后持久保存在根目录 .lan-token.txt（已 gitignore），
      重启不变，手机端填一次永久有效
    · 服务器地址与令牌显示在应用设置页「手机连接」卡片，随时可查
-   · 显式设置的环境变量 HOST / AI_TINGJI_TOKEN 优先级更高 */
+   · 显式设置的环境变量 HOST / AI_TINGJI_TOKEN 优先级更高
+   · 只想本机使用（不对局域网开放）时，启动前设 AI_TINGJI_LAN=0，
+     此时不改 HOST、不生成令牌，Node 服务保持默认 127.0.0.1 */
 function applyLanMode() {
+  if (String(process.env.AI_TINGJI_LAN || '').trim() === '0') {
+    console.log('[LAN] AI_TINGJI_LAN=0：已关闭局域网模式，只监听回环');
+    return false;
+  }
   try {
     const tokenFile = path.join(getRoot(), '.lan-token.txt');
     let token = '';
@@ -861,6 +867,17 @@ function openBrowserWindow(url) {
 
 function registerBrowserIpc() {
   ipcMain.on('open-browser', (_e, url) => { openBrowserWindow(url); });
+  /* 「仅下载」的保存位置。浏览器拿不到本地绝对路径，桌面版用系统原生目录框；
+     返回空串表示用户取消，前端保留原路径不动。 */
+  ipcMain.handle('choose-download-dir', async (_e, current) => {
+    const opts = {
+      title: '选择视频保存位置',
+      defaultPath: current || app.getPath('downloads'),
+      properties: ['openDirectory', 'createDirectory'],
+    };
+    const r = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    return r.canceled ? '' : (r.filePaths && r.filePaths[0]) || '';
+  });
 }
 
 app.whenReady().then(() => {

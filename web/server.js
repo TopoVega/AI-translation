@@ -5,6 +5,9 @@
  *   2) 代理 /api/transcribe -> 任意 OpenAI 兼容 /v1/audio/transcriptions 端点
  *      （解决浏览器 CORS 与 API Key 暴露问题）
  *   3) /api/download        -> 调用本地 yt-dlp 把链接视频下载到可写目录
+ *      mode=import（默认）：下载到临时目录并登记 /media/<key>，前端接着转写
+ *      mode=save（仅本机）：下载到用户指定的文件夹，只保存文件，不登记、不转写
+ *      /api/download/dir    -> 默认保存位置 / 目录可写校验
  *      /api/download/status -> 查询某个下载任务的进度
  *      /media/<file>        -> 流式回传给前端，供抽关键帧 / 转写复用
  * 启动：node server.js   然后访问 http://localhost:3210
@@ -18,11 +21,21 @@ const { guardProxyURL, redirectBlocked } = require("./net-guard");
 const { appRoot, writableFallback } = require("./paths");
 const ai = require("./ai");
 const ytdlp = require("./ytdlp");
+const dlDir = require("./download-dir");
+const sites = require("./sites");
 
 const PORT = process.env.PORT || 3210;
-/* 只监听回环地址：禁止局域网 / 公网直连本服务（此前默认绑定 0.0.0.0，属于配置失误） */
+/* Node 独立运行（START.bat / node web/server.js）默认只监听回环。
+   Electron 桌面壳为了手机连接会在启动时显式设置 HOST=0.0.0.0 + 令牌，
+   可用 AI_TINGJI_LAN=0 关闭；公网访问仍需 Tailscale / 反向代理，不要直接映射端口。 */
 const HOST = process.env.HOST || "127.0.0.1";
 const ROOT = __dirname;
+/* 版本号单一事实来源：package.json。页面不再硬编码 v2.0 之类的假版本。
+   打包后 __dirname 位于 app.asar/web，package.json 在上一级，读不到就如实返回 unknown。 */
+let APP_VERSION = "unknown";
+try {
+  APP_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version || "unknown";
+} catch (e) { /* 保持 unknown，不猜 */ }
 /* 转写上游超时：长音频单段可达数分钟，默认给足 20 分钟（可用 ASR_TIMEOUT_MS 覆盖） */
 const TRANSCRIBE_TIMEOUT_MS = Number(process.env.ASR_TIMEOUT_MS) || 20 * 60 * 1000;
 
@@ -160,11 +173,14 @@ async function modelStatus() {
   try {
     const r = await fetch(MOSS_URL + "/progress", { signal: AbortSignal.timeout(1500) });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { reachable: true, ready: false, failed: true, percent: 0, msg: "模型服务响应异常 (HTTP " + r.status + ")" };
+    if (!r.ok) return { reachable: true, ready: false, failed: true, degraded: false, failCount: 0, percent: 0, msg: "模型服务响应异常 (HTTP " + r.status + ")" };
     return {
       reachable: true,
       ready: !!j.ready,
       failed: !!j.failed,
+      degraded: !!j.degraded,
+      failCount: Number(j.fail_count) || 0,
+      lastFailAt: Number(j.last_fail_at) || 0,
       percent: Number(j.percent) || 0,
       phase: j.phase || "",
       msg: j.msg || "",
@@ -172,7 +188,7 @@ async function modelStatus() {
     };
   } catch (e) {
     return {
-      reachable: false, ready: false, failed: false, percent: 0,
+      reachable: false, ready: false, failed: false, degraded: false, failCount: 0, percent: 0,
       msg: "模型服务未启动",
       error: (e && e.name === "TimeoutError") ? "探测超时" : "",
     };
@@ -188,7 +204,17 @@ function registerMedia(absPath) {
   // 回收：只保留最近 200 个
   const keys = Object.keys(MEDIA);
   if (keys.length > 200) { for (const old of keys.slice(0, keys.length - 200)) delete MEDIA[old]; }
+  persistState();
   return k;
+}
+/* 「仅下载」用内置浏览器截流时，截流器会顺手登记 /media。
+   搬运到用户文件夹后要把这条登记撤掉：仅下载不向播放链路暴露任何媒体。 */
+function unregisterMedia(m) {
+  if (!m) return;
+  let k = String(m);
+  if (k.startsWith("/media/")) k = k.slice("/media/".length).split("?")[0];
+  delete MEDIA[k];
+  persistState();
 }
 
 const IS_WIN = process.platform === "win32";
@@ -197,6 +223,8 @@ function toolsExist(dir) {
   return fs.existsSync(path.join(dir, IS_WIN ? "yt-dlp.exe" : "yt-dlp"));
 }
 function getToolsDir() {
+  /* 允许显式指定工具目录（换机分发 / 自动化验证时用），不设则按打包 / 开发两种布局自动找 */
+  if (process.env.AI_TINGJI_TOOLS_DIR) return process.env.AI_TINGJI_TOOLS_DIR;
   const cands = [];
   // 打包：electron-builder extraResources 把 tools/ 复制到 process.resourcesPath/tools
   if (process.resourcesPath) cands.push(path.join(process.resourcesPath, "tools"));
@@ -240,10 +268,19 @@ const PROXY_FILE = process.env.AI_TINGJI_YTDLP_PROXY_FILE || path.join(appRoot()
 function currentProxy() {
   return ytdlp.readProxy(process.env.AI_TINGJI_YTDLP_PROXY, PROXY_FILE);
 }
-/* 传给 yt-dlp 的公共参数：代理 + JS 运行时。
-   本服务就跑在 node 上，process.execPath 即现成的运行时，不必额外探测或要求用户装东西。 */
-function ytdlpCommon() {
-  return { proxy: currentProxy(), nodePath: process.execPath };
+/* 传给 yt-dlp 的公共参数：代理策略 + JS 运行时。
+   本服务就跑在 node 上，process.execPath 即现成的运行时，不必额外探测或要求用户装东西。
+   代理按站点决定：B站 / 抖音等境内站点强制直连，YouTube 等境外站点用配置好的代理，
+   避免本机失效的 HTTP(S)_PROXY 环境变量把境内请求也带走（实测会报 "Unable to connect to proxy"）。 */
+function ytdlpCommon(url) {
+  const s = sites.detectSite(url);
+  return { proxy: currentProxy(), proxyPolicy: sites.proxyPolicy(s), nodePath: process.execPath };
+}
+/* 报错归类要带上站点：抖音的 cookie 提示与 YouTube 的代理提示不一样，
+   境内站点也不该让用户去配代理。 */
+function errorCtx(url) {
+  const s = sites.detectSite(url);
+  return { hasProxy: !s.domestic && !!currentProxy(), site: s.key };
 }
 
 /* ---------- 下载目录监听：自动接入浏览器下载插件（如"抖音下载大师"）产出的视频 ---------- */
@@ -259,7 +296,7 @@ function saveWatchConfig() {
   try { fs.mkdirSync(path.dirname(WATCH_FILE), { recursive: true }); } catch (e) {}
   try { fs.writeFileSync(WATCH_FILE, JSON.stringify(WATCH, null, 2)); } catch (e) {}
 }
-function defaultDownloadDir() { return path.join(os.homedir(), "Downloads"); }
+function defaultDownloadDir() { return dlDir.defaultDownloadDir(); }
 /* 探测日志：手机 App 自动发现电脑时每个候选地址都会请求 /api/lan/info，
    落盘记录可以判断"手机的扫描到底有没有到达这台电脑"（网络层 vs 应用层问题） */
 const PROBE_LOG = path.join(path.dirname(WATCH_FILE), "lan-probes.log");
@@ -357,10 +394,17 @@ function streamMedia(req, res, key) {
   const range = req.headers.range;
   if (range) {
     const m = /bytes=(\d*)-(\d*)/.exec(range);
-    let start = m && m[1] ? parseInt(m[1], 10) : 0;
-    let end = m && m[2] ? parseInt(m[2], 10) : total - 1;
+    /* 非法 / 越界 Range 以前会算出负的 Content-Length，直接挂掉响应，这里统一回 416 */
+    const bad = () => {
+      res.writeHead(416, Object.assign({ "Content-Range": `bytes */${total}` }, corsHeaders(res.__origin)));
+      res.end("Range Not Satisfiable");
+    };
+    if (!m) return bad();
+    let start = m[1] ? parseInt(m[1], 10) : 0;
+    let end = m[2] ? parseInt(m[2], 10) : total - 1;
     if (isNaN(start) || start < 0) start = 0;
     if (isNaN(end) || end >= total) end = total - 1;
+    if (start >= total || start > end) return bad();
     res.writeHead(206, Object.assign({
       "Content-Type": type, "Accept-Ranges": "bytes",
       "Content-Range": `bytes ${start}-${end}/${total}`,
@@ -373,13 +417,35 @@ function streamMedia(req, res, key) {
   }
 }
 
+/* 「解析元信息 → 下载 → 收尾」封成一步：正常链路与「抖音截流失败回退」共用。
+   job 已经建立并回给前端，这里只负责把它驱动到终态，不重复创建任务。 */
+function runYtdlpFlow(job, url, cargs, destDir, saveOnly) {
+  job.engine = "ytdlp";
+  if (!toolsExist(getToolsDir())) {
+    job.status = "error";
+    job.error = "未找到 tools/yt-dlp.exe，请先将 yt-dlp / ffmpeg 放入项目 tools 目录";
+    job.stage = "";
+    return;
+  }
+  job.stage = "正在解析视频信息…";
+  (async () => {
+    try {
+      const meta = await probeMeta(url, cargs);
+      job.title = meta.title; job.duration = meta.duration;
+      startDownload(url, meta, job, cargs, destDir, { saveOnly });
+    } catch (e) {
+      job.status = "error"; job.error = e.message; job.stage = "";
+    }
+  })();
+}
+
 /* ---------- 运行 yt-dlp：先探测元信息，再下载 ---------- */
 function probeMeta(url, cargs) {
   cargs = cargs || [];
   return new Promise((resolve, reject) => {
     /* 标题走文件回读，不走 stdout——见 web/ytdlp.js 里那段 GBK 的说明 */
     const printFile = path.join(os.tmpdir(), `ai-tingji-probe-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}.txt`);
-    const args = ytdlp.buildArgs(Object.assign({ mode: "probe", url, printFile, extraArgs: cargs }, ytdlpCommon()));
+    const args = ytdlp.buildArgs(Object.assign({ mode: "probe", url, printFile, extraArgs: cargs }, ytdlpCommon(url)));
     const p = spawn(exe("yt-dlp"), args, { windowsHide: true });
     let err = "";
     p.stderr.on("data", d => err += d.toString("utf8"));
@@ -394,7 +460,7 @@ function probeMeta(url, cargs) {
       if (code !== 0 || !info || !info.id) {
         /* 归类而不是原样抛英文：用户看到 "timed out" 不知道该干什么，
            但"这台机器连不上该站点，去设置里填代理"是能行动的 */
-        const c = ytdlp.classifyError(err, { hasProxy: !!currentProxy() });
+        const c = ytdlp.classifyError(err, errorCtx(url));
         return reject(new Error(c.message));
       }
       resolve(info);
@@ -402,15 +468,23 @@ function probeMeta(url, cargs) {
   });
 }
 
-function startDownload(url, meta, job, cargs, dir) {
+function startDownload(url, meta, job, cargs, dir, opts) {
   cargs = cargs || [];
+  opts = opts || {};
+  const saveOnly = !!opts.saveOnly;
   const base = dir || DL_DIR;
   job.dir = base;
+  job.mode = saveOnly ? "save" : "import";
   ensureDLDir(base);
-  const outTpl = path.join(base, "%(id)s.%(ext)s");
+  /* 用户自己的文件夹里可能早就有几十个视频：先拍快照，收尾只认本次新增的那一个 */
+  const before = saveOnly ? dlDir.snapshot(base) : null;
+  const outTpl = dlDir.outputTemplate(base, saveOnly);
+  /* 重复下载同一条链接时 yt-dlp 默认"已存在就跳过"，退出码仍是 0，
+     收尾就会找不到新文件而误报失败。仅下载模式显式覆盖自己上次那份。 */
+  const extra = saveOnly ? cargs.concat(["--force-overwrites"]) : cargs;
   const args = ytdlp.buildArgs(Object.assign(
-    { mode: "download", url, outTpl, ffmpegDir: getToolsDir(), extraArgs: cargs },
-    ytdlpCommon()
+    { mode: "download", url, outTpl, noRestrict: saveOnly, ffmpegDir: getToolsDir(), extraArgs: extra },
+    ytdlpCommon(url)
   ));
   const p = spawn(exe("yt-dlp"), args, { windowsHide: true });
   job.status = "downloading";
@@ -430,28 +504,46 @@ function startDownload(url, meta, job, cargs, dir) {
   let errtail = "";
   p.stderr.on("data", d => { errtail += d.toString("utf8"); });
 
-  p.on("error", e => { job.status = "error"; job.error = "无法启动 yt-dlp：" + e.message; });
+  p.on("error", e => { job.status = "error"; job.error = "无法启动 yt-dlp：" + e.message; job.stage = ""; });
   p.on("close", async code => {
     if (code !== 0) {
       job.status = "error";
-      job.error = ytdlp.classifyError(errtail, { hasProxy: !!currentProxy() }).message;
+      job.error = ytdlp.classifyError(errtail, errorCtx(url)).message;
+      job.stage = "";
       return;
     }
     /* 优先取预期的 id.mp4；站点改了 id 时兜底取本任务目录里最新的 mp4
-       （必须限定在 base，否则手机任务失败时可能捡到电脑导入的片子） */
-    let abs = path.join(base, (meta.id || "").replace(/[^\w.-]/g, "_") + ".mp4");
-    if (!fs.existsSync(abs)) {
-      try {
-        const cands = fs.readdirSync(base).filter(f => f.toLowerCase().endsWith(".mp4"))
-          .map(f => ({ f, t: fs.statSync(path.join(base, f)).mtimeMs }))
-          .sort((a, b) => b.t - a.t);
-        abs = cands[0] ? path.join(base, cands[0].f) : "";
-      } catch (e) { abs = ""; }
+       （必须限定在 base，否则手机任务失败时可能捡到电脑导入的片子）。
+       仅下载模式不能这么干——用户目录里的旧视频会被误认成下载成果，只认快照里没有的新文件。 */
+    let abs = "";
+    if (saveOnly) {
+      abs = dlDir.findSavedFile(base, before);
+    } else {
+      abs = path.join(base, (meta.id || "").replace(/[^\w.-]/g, "_") + ".mp4");
+      if (!fs.existsSync(abs)) {
+        try {
+          const cands = fs.readdirSync(base).filter(f => f.toLowerCase().endsWith(".mp4"))
+            .map(f => ({ f, t: fs.statSync(path.join(base, f)).mtimeMs }))
+            .sort((a, b) => b.t - a.t);
+          abs = cands[0] ? path.join(base, cands[0].f) : "";
+        } catch (e) { abs = ""; }
+      }
     }
-    if (!abs || !fs.existsSync(abs)) { job.status = "error"; job.error = "下载结束但找不到成品文件"; return; }
+    if (!abs || !fs.existsSync(abs)) { job.status = "error"; job.error = "下载结束但找不到成品文件"; job.stage = ""; return; }
     const bad = await checkComplete(abs, meta.duration);
-    if (bad) { job.status = "error"; job.error = bad; return; }
-    job.percent = 100; job.status = "done"; job.file = "/media/" + registerMedia(abs);
+    if (bad) { job.status = "error"; job.error = bad; job.stage = ""; return; }
+    job.percent = 100; job.status = "done";
+    if (saveOnly) {
+      /* 纯下载：不登记 /media、不返回给前端 fetch、不创建转写记录 */
+      job.savedPath = abs;
+      job.savedName = path.basename(abs);
+      job.dir = path.dirname(abs);
+      job.file = null;
+      job.stage = "已保存到文件夹";   /* 覆盖掉探测阶段的残留文案，任务总览要显示终态 */
+    } else {
+      job.file = "/media/" + registerMedia(abs);
+      job.stage = "";   /* 清掉残留，让任务总览落到「下载完成」 */
+    }
   });
 }
 
@@ -459,6 +551,17 @@ function startDownload(url, meta, job, cargs, dir) {
 function extractUrl(t) {
   const m = (t || "").match(/https?:\/\/[A-Za-z0-9\-._~:\/?#\[\]@!$&'()*+,;=%]+/);
   return m ? m[0] : "";
+}
+
+/* 解析分享短链的最终落地地址（只跟着跳转拿 URL，不下载内容）。
+   抖音短链会落到 ixigua 镜像等 yt-dlp 认不出的落地页，需要先归一化。
+   失败或超时原样返回，让 yt-dlp 按旧行为自己处理。 */
+async function resolveFinalUrl(url) {
+  try {
+    const r = await fetch(url, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(8000) });
+    try { if (r.body && typeof r.body.cancel === "function") r.body.cancel(); } catch (e) { /* 取不取消无所谓 */ }
+    return r.url || url;
+  } catch (e) { return url; }
 }
 
 /* ---------- 服务端转写任务队列 ----------
@@ -481,6 +584,7 @@ function newTranscribeJob(meta) {
   };
   const keys = Object.keys(TRANSCRIBE_JOBS);
   if (keys.length > 20) { for (const k of keys.slice(0, keys.length - 20)) delete TRANSCRIBE_JOBS[k]; }
+  persistState();
   return TRANSCRIBE_JOBS[id];
 }
 /* 全部转写任务串行执行：同一块显卡同时跑两个 0.9B 推理极易 OOM，
@@ -497,9 +601,10 @@ function pumpJobs() {
   const next = JOB_QUEUE.shift();
   if (!next) return;
   jobRunning = true;
-  next.job.stage = JOB_QUEUE.length ? "开始处理…" : "开始处理…";
+  next.job.stage = "开始处理…";
   runTranscribeJob(next.job, next.file, next.cfg).finally(() => {
     jobRunning = false;
+    persistState();       /* 任务终态（结果 / 失败原因）落盘 */
     pumpJobs();
   });
 }
@@ -598,6 +703,95 @@ async function transcribeWav(cfg, wavPath) {
 const { PCT, jobPercent, liveStage } = require("./progress");
 /* 实测速率跨任务、跨重启保留：新任务的第一段仍按最近的历史速率给个粗估计。 */
 let segRateHistory = Number(ai.metric("segRateMsPerSec")) || 0;
+
+/* ---------- 进程内状态的轻量持久化 ----------
+   MEDIA / TRANSCRIBE_JOBS 原本只在内存里，电脑一重启媒体 key 与任务结果全丢：
+   手机上重试报「媒体不存在」，PC 上存了 jobId 也查不到任何状态。
+   这里把「媒体登记 + 任务结果」写到可写目录，重启后恢复：
+   · 已完成的转写结果仍能被三端取回
+   · 未跑完的任务明确标成「已中断」，不假装还在跑
+   · 媒体 key 继续有效，链接导入的转写不必重新上传
+   不恢复 GPU 执行现场（进程都没了），只恢复状态与结果。 */
+/* 冒烟测试通过 AI_TINGJI_SERVER_STATE 指到临时独占文件，避免写脏开发机状态 */
+const STATE_FILE = process.env.AI_TINGJI_SERVER_STATE || path.join(appRoot(), ".server-state.json");
+function isSafeMediaPath(p) {
+  if (typeof p !== "string" || !path.isAbsolute(p) || p.indexOf("\0") >= 0) return false;
+  const roots = [os.homedir(), DL_DIR, appRoot()];
+  return roots.some(r => {
+    try {
+      const rr = path.resolve(r);
+      return p === rr || p.startsWith(rr + path.sep);
+    } catch (e) { return false; }
+  });
+}
+function readState() {
+  try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")) || {}; }
+  catch (e) { return {}; }
+}
+function writeStateNow() {
+  try {
+    const media = {};
+    for (const k of Object.keys(MEDIA)) {
+      const p = MEDIA[k];
+      if (!isSafeMediaPath(p)) continue;
+      try { if (fs.existsSync(p)) media[k] = p; } catch (e) {}
+    }
+    const jobs = {};
+    for (const id of Object.keys(TRANSCRIBE_JOBS)) {
+      const j = TRANSCRIBE_JOBS[id];
+      jobs[id] = {
+        id, status: j.status, phase: j.phase, stage: j.stage, percent: j.percent,
+        done: j.done, total: j.total, label: j.label, title: j.title, src: j.src,
+        startedAt: j.startedAt, error: j.error || null,
+        result: j.status === "done" ? (j.result || null) : null,
+      };
+    }
+    const data = JSON.stringify({ savedAt: Date.now(), media, jobs });
+    const tmp = STATE_FILE + ".tmp";
+    fs.writeFileSync(tmp, data, "utf8");
+    try { fs.renameSync(tmp, STATE_FILE); }
+    catch (e) { fs.writeFileSync(STATE_FILE, data, "utf8"); }
+  } catch (e) { /* 状态写失败不能影响转写主流程 */ }
+}
+let stateTimer = null;
+function persistState() {
+  if (stateTimer) clearTimeout(stateTimer);
+  stateTimer = setTimeout(() => { stateTimer = null; writeStateNow(); }, 500);
+}
+process.on("exit", () => {
+  if (stateTimer) { clearTimeout(stateTimer); stateTimer = null; writeStateNow(); }
+});
+/* 启动时恢复：只认仍存在、且落在允许目录内的媒体文件 */
+(function restoreState() {
+  const s = readState();
+  for (const [k, p] of Object.entries(s.media || {})) {
+    if (!isSafeMediaPath(p)) continue;
+    try { if (!fs.existsSync(p)) continue; } catch (e) { continue; }
+    MEDIA[k] = p;
+    const n = Number(String(k).replace(/^m/, ""));
+    if (Number.isFinite(n) && n > MEDIA_SEQ) MEDIA_SEQ = n;
+  }
+  for (const [id, j] of Object.entries(s.jobs || {})) {
+    if (!j || typeof j !== "object") continue;
+    const wasRunning = j.status === "queued" || j.status === "running";
+    TRANSCRIBE_JOBS[id] = {
+      id, status: wasRunning ? "error" : (j.status || "error"),
+      phase: wasRunning ? "interrupted" : (j.phase || ""),
+      stage: wasRunning ? "已中断（电脑重启）" : (j.stage || ""),
+      percent: wasRunning ? 0 : (j.percent || 0),
+      done: j.done || 0, total: j.total || 0,
+      label: j.label || "", title: j.title || "", src: j.src === "phone" ? "phone" : "pc",
+      startedAt: j.startedAt || Date.now(),
+      error: wasRunning ? "电脑重启，任务已中断；请重新发起转写" : (j.error || null),
+      result: j.status === "done" ? (j.result || null) : null,
+      cancel: false, inputFile: null,
+      phaseStartedAt: Date.now(), segStartedAt: 0,
+      segRateMsPerSec: segRateHistory, segSec: 0,
+    };
+  }
+  const nm = Object.keys(MEDIA).length, nj = Object.keys(TRANSCRIBE_JOBS).length;
+  if (nm || nj) console.log(`[state] 恢复 ${nm} 个媒体登记 / ${nj} 条任务状态`);
+})();
 function setJobPhase(job, phase, stage) {
   job.phase = phase;
   if (stage) job.stage = stage;
@@ -726,6 +920,7 @@ function clearPhoneCache() {
   }
   console.log(`[phone-cache] 清理 ${removed} 个 / 释放 ${(bytes / 1048576).toFixed(1)}MB，跳过 ${skipped} 个`,
     skipDetail.length ? JSON.stringify(skipDetail) : '');
+  persistState();       /* 登记表里的死链被清掉，落盘状态也要跟着更新 */
   return { removed, bytes, skipped, skipDetail };
 }
 /* 上次进程被强杀会留下 job_ 转写临时目录；新进程里不可能有在跑的任务，直接回收 */
@@ -789,58 +984,116 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/api/download") {
     try {
       const raw = await readBody(req, 2);
-      const { url, browser } = JSON.parse(raw.toString("utf8"));
-      const cleanUrl = extractUrl(url) || (url || "").trim();
+      const body = JSON.parse(raw.toString("utf8"));
+      const { url, browser } = body;
+      let cleanUrl = extractUrl(url) || (url || "").trim();
       if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
         return sendJSON(res, 400, { error: "请输入合法的视频链接（可直接粘贴整段分享文案）" });
       }
-      /* 非本机来源 = 手机（或远程）请求，落到 phone/ 子目录，便于电脑一键卸负担 */
-      const destDir = isLocalReq(req) ? DL_DIR : PHONE_DIR;
+      /* 抖音分享短链先解析真实落地地址：可能跳到 ixigua 镜像页（yt-dlp 认不出），
+         归一化成 /video/<id> 形式后才能进到正确的识别与 Cookie 提示阶段。 */
+      if (/^https?:\/\/v\.douyin\.com\//i.test(cleanUrl)) {
+        cleanUrl = sites.normalizeUrl(await resolveFinalUrl(cleanUrl));
+      } else {
+        cleanUrl = sites.normalizeUrl(cleanUrl);
+      }
+      /* 仅下载只认本机请求：手机 / 远程不能把文件写到电脑上的任意目录。
+         远程即使传 mode=save 也按原来的导入流程处理，行为不变。 */
+      const saveOnly = body.mode === "save" && isLocalReq(req);
+      let destDir;
+      if (saveOnly) {
+        const v = dlDir.resolveDir(body.dir);
+        if (!v.ok) return sendJSON(res, 400, { error: "保存位置不可用：" + v.error });
+        destDir = v.dir;
+      } else {
+        /* 非本机来源 = 手机（或远程）请求，落到 phone/ 子目录，便于电脑一键卸负担 */
+        destDir = isLocalReq(req) ? DL_DIR : PHONE_DIR;
+      }
       ensureDLDir(destDir);
 
-      /* 桌面 Electron 优先使用内置浏览器抓抖音；手机/PWA 没有内置浏览器时，
-         直接回退到 yt-dlp + cookies.txt / 浏览器 Cookie，手机只需粘贴链接即可。 */
-      if (/douyin\.com|iesdouyin\.com/i.test(cleanUrl) && typeof global.__douyinFetcher === "function") {
-        const job = newJob(); job.status = "downloading"; job.percent = 2; job.dir = destDir; job.src = jobSrc(destDir); job.stage = "正在打开视频页面…";
-        sendJSON(res, 200, { job: job.id });
-        const onProg = (pct, note) => {
-          if (typeof pct === "number") job.percent = Math.max(2, Math.min(99, pct));
-          if (note) job.stage = note;
-        };
-        (async () => {
-          try {
-            const r = await global.__douyinFetcher(cleanUrl, onProg, destDir);
-            job.title = r.title || ""; job.duration = r.duration || 0;
-            const bad = await checkComplete(resolveMedia(r.file), r.duration);
-            if (bad) { job.status = "error"; job.error = bad; job.stage = ""; return; }
-            job.percent = 100; job.status = "done"; job.file = r.file; job.stage = "";
-          } catch (e) { job.status = "error"; job.error = e.message; }
-        })();
-        return;
-      }
-
-      if (!toolsExist(getToolsDir())) {
-        return sendJSON(res, 500, { error: "未找到 tools/yt-dlp.exe，请先将 yt-dlp / ffmpeg 放入项目 tools 目录" });
-      }
+      const site = sites.detectSite(cleanUrl);
       const ALLOWED_BROWSER = ["chrome", "edge", "firefox", "brave", "chromium", "opera", "vivaldi", "safari"];
       const br = String(browser || "").toLowerCase();
       const cargs = ALLOWED_BROWSER.includes(br) ? ["--cookies-from-browser", br] : cookieArgs();
-      const job = newJob(); job.dir = destDir; job.src = jobSrc(destDir);
-      sendJSON(res, 200, { job: job.id });
-      // 异步执行：先探测元信息再下载，前端通过 status 轮询进度
-      (async () => {
-        try {
-          const meta = await probeMeta(cleanUrl, cargs);
-          job.title = meta.title; job.duration = meta.duration;
-          startDownload(cleanUrl, meta, job, cargs, destDir);
-        } catch (e) {
-          job.status = "error"; job.error = e.message;
-        }
-      })();
+
+      /* 抖音网页版没有 fresh cookies 时 yt-dlp 必定失败（实测），
+         所以桌面 Electron 的内置浏览器截流是它的主路径。
+         两条链路都允许截流：仅下载把成品搬到用户目录、不登记 /media、不转写；
+         截流失败自动回退 yt-dlp + Cookie，不再一次失败就终止。 */
+      const canCapture = site.key === "douyin" && typeof global.__douyinFetcher === "function";
+      if (!canCapture && !toolsExist(getToolsDir())) {
+        return sendJSON(res, 500, { error: "未找到 tools/yt-dlp.exe，请先将 yt-dlp / ffmpeg 放入项目 tools 目录" });
+      }
+
+      const job = newJob();
+      job.dir = destDir; job.src = jobSrc(destDir);
+      job.mode = saveOnly ? "save" : "import";
+      job.site = site.key; job.engine = canCapture ? "capture" : "ytdlp";
+      sendJSON(res, 200, { job: job.id, mode: job.mode, dir: destDir, site: site.key, engine: job.engine });
+
+      const onProg = (pct, note) => {
+        if (typeof pct === "number") job.percent = Math.max(2, Math.min(99, pct));
+        if (note) job.stage = note;
+      };
+
+      if (canCapture) {
+        job.status = "downloading"; job.percent = 2; job.stage = "正在打开视频页面…";
+        (async () => {
+          try {
+            const r = await global.__douyinFetcher(cleanUrl, onProg, destDir);
+            job.capturedMedia = r.file || "";
+            const abs = resolveMedia(r.file);
+            if (!abs || !fs.existsSync(abs)) throw new Error("内置浏览器没拿到成品文件");
+            const bad = await checkComplete(abs, r.duration);
+            if (bad) throw new Error(bad);
+            job.title = r.title || ""; job.duration = r.duration || 0;
+            if (saveOnly) {
+              /* 截流器写死 dy_xxx.mp4 并登记 /media；仅下载要搬到用户文件夹、
+                 用可读标题命名，且把 /media 登记撤掉，绝不进入转写链路。 */
+              const saved = dlDir.placeCapturedFile(abs, destDir, r.title);
+              unregisterMedia(r.file);
+              job.savedPath = saved; job.savedName = path.basename(saved);
+              job.dir = destDir; job.file = null; job.stage = "已保存到文件夹";
+            } else {
+              job.file = r.file; job.stage = "";
+            }
+            job.percent = 100; job.status = "done";
+          } catch (e) {
+            job.captureError = e && e.message ? e.message : String(e);
+            job.stage = "内置浏览器截流未成功，正在改用 yt-dlp…";
+            job.percent = 2;
+            runYtdlpFlow(job, cleanUrl, cargs, destDir, saveOnly);
+          }
+        })();
+        return;
+      }
+      runYtdlpFlow(job, cleanUrl, cargs, destDir, saveOnly);
     } catch (e) {
       return sendJSON(res, 500, { error: "下载请求失败：" + e.message });
     }
     return;
+  }
+
+  /* ---------- 仅下载：默认保存位置 / 目录可写校验 ----------
+     GET 只回显系统「下载」文件夹，不含任何隐私；POST 会真写一次探针文件确认可写，
+     所以只许电脑本机调用，手机不能拿来探测这台机器的目录结构。 */
+  if (req.url.split("?")[0] === "/api/download/dir") {
+    if (req.method === "GET") {
+      return sendJSON(res, 200, { defaultDir: defaultDownloadDir(), tempDir: DL_DIR });
+    }
+    if (req.method === "POST") {
+      if (!isLocalReq(req)) return sendJSON(res, 403, { error: "保存位置只能在电脑本机校验" });
+      try {
+        const raw = await readBody(req, 1);
+        let body = {};
+        try { body = JSON.parse(raw.toString("utf8")); } catch (e) { /* 空体也当默认目录 */ }
+        const v = dlDir.resolveDir(body.dir);
+        if (!v.ok) return sendJSON(res, 400, { ok: false, error: v.error });
+        return sendJSON(res, 200, { ok: true, dir: v.dir, isDefault: !body.dir });
+      } catch (e) {
+        return sendJSON(res, 500, { error: "目录校验失败：" + e.message });
+      }
+    }
   }
 
   /* ---------- 查询下载进度 ---------- */
@@ -848,7 +1101,14 @@ const server = http.createServer(async (req, res) => {
     const q = new URL(req.url, "http://localhost").searchParams;
     const job = JOBS[q.get("job")];
     if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
-    return sendJSON(res, 200, { status: job.status, percent: Math.round(job.percent), title: job.title, duration: job.duration, file: job.file, error: job.error, stage: job.stage || "", phone: job.dir === PHONE_DIR });
+    return sendJSON(res, 200, {
+      status: job.status, percent: Math.round(job.percent), title: job.title,
+      duration: job.duration, file: job.file, error: job.error, stage: job.stage || "",
+      phone: job.dir === PHONE_DIR,
+      mode: job.mode || "import", savedPath: job.savedPath || "", savedName: job.savedName || "", dir: job.dir || "",
+      site: job.site || "other", engine: job.engine || "ytdlp", captureError: job.captureError || "",
+      capturedMedia: job.capturedMedia || "",
+    });
   }
 
   /* ---------- 监听目录：配置读写 & 拉取待导入 ---------- */
@@ -877,17 +1137,25 @@ const server = http.createServer(async (req, res) => {
     return sendJSON(res, 200, clearPhoneCache());
   }
 
+  /* ---------- 版本信息（页面显示用，不含任何敏感配置）---------- */
+  if (req.method === "GET" && req.url.split("?")[0] === "/api/version") {
+    return sendJSON(res, 200, { ok: true, version: APP_VERSION });
+  }
+
   /* ---------- AI 纪要 / 问答（生成只在服务端一处，三端只渲染）---------- */
   if (req.method === "GET" && req.url.startsWith("/api/ai/status")) {
     return sendJSON(res, 200, ai.status());
   }
   /* 手机直连要填 Key，五十多个字符在手机上敲不现实，所以给一次同步机会。
-     注意这与 /api/ai/config 相反：那个只许本机写，这个必须能让手机读到，
-     因此凡是拿到令牌的局域网设备都能取走 Key——每次取都打一行日志，别让它悄悄发生。 */
+     Key 是凭据：不能靠「私有网段免令牌」就把它交给同一 Wi-Fi 里的任意设备。
+     规则 = 电脑本机免令牌可用；手机必须带着配对时拿到的有效令牌
+     （Android 端 Api.url() 会自动附上 prefs.token，功能不受影响）。 */
   if (req.method === "GET" && req.url.split("?")[0] === "/api/ai/key") {
+    const allowKey = isLocalReq(req) || (!!AUTH_TOKEN && tokenFrom(req) === AUTH_TOKEN);
+    if (!allowKey) return sendJSON(res, 403, { error: "大模型 Key 只向电脑本机或已配对的手机下发" });
     const c = ai.config();
     if (!c.enabled) return sendJSON(res, 409, { error: "电脑端尚未配置大模型" });
-    console.log("[ai] 已向 " + (req.socket.remoteAddress || "?") + " 下发大模型 Key（手机直连同步）");
+    console.log("[ai] 已向 " + (req.socket.remoteAddress || "?") + " 下发大模型 Key（令牌校验通过）");
     return sendJSON(res, 200, { ok: true, base: c.base, model: c.model, key: c.key });
   }
 
@@ -1119,6 +1387,7 @@ const server = http.createServer(async (req, res) => {
       const job = TRANSCRIBE_JOBS[id];
       if (!job) return sendJSON(res, 404, { error: "任务不存在或已过期" });
       job.cancel = true;
+      persistState();
       /* 还在排队里的直接出队，不必等它跑起来 */
       const qi = JOB_QUEUE.findIndex(x => x.job.id === id);
       if (qi >= 0) { JOB_QUEUE.splice(qi, 1); job.status = "error"; job.error = "已中止"; job.stage = "已中止"; }
@@ -1161,10 +1430,12 @@ const server = http.createServer(async (req, res) => {
     const DL_STAGE = { probing: "解析链接中…", downloading: "电脑上下载中…", done: "下载完成", error: "下载失败" };
     for (const k in JOBS) {
       const j = JOBS[k];
+      const isSave = j.mode === "save";
       rows.push({
-        kind: "下载", id: j.id, label: j.title || (j.file ? path.basename(String(j.file)) : "") || j.id,
+        kind: isSave ? "仅下载" : "下载", id: j.id,
+        label: j.title || j.savedName || (j.file ? path.basename(String(j.file)) : "") || j.id,
         src: j.src || "pc", status: j.status, phase: j.status,
-        stage: j.stage || DL_STAGE[j.status] || j.status,
+        stage: j.stage || (isSave && j.status === "done" ? "已保存到文件夹" : DL_STAGE[j.status]) || j.status,
         percent: Math.round(j.percent || 0), step: "",
         error: j.error, startedAt: j.startedAt, elapsedSec: Math.round((now - j.startedAt) / 1000),
       });

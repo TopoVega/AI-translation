@@ -53,13 +53,27 @@ start "AI Translation Web" /min "%NODE_CMD%" "web\server.js"
 REM ---- 5) wait for MOSS model loaded ----
 echo  [4/4] Loading MOSS model (about 20-40s), please wait ...
 set /a TRIES=0
+set "HEALTH_FILE=%TEMP%\ai-tingji-health.txt"
 :wait_moss
-curl -s http://127.0.0.1:8000/health 2>nul | findstr /C:"true" >nul
+curl -s http://127.0.0.1:8000/health/plain 2>nul > "%HEALTH_FILE%"
+findstr /C:"READY" "%HEALTH_FILE%" >nul 2>nul
 if not errorlevel 1 goto moss_ready
+findstr /C:"FAILED" "%HEALTH_FILE%" >nul 2>nul
+if not errorlevel 1 goto moss_failed
+findstr /C:"DEGRADED" "%HEALTH_FILE%" >nul 2>nul
+if not errorlevel 1 goto moss_failed
 timeout /t 3 /nobreak >nul
 set /a TRIES+=1
 if !TRIES! geq 25 goto moss_timeout
 goto wait_moss
+
+:moss_failed
+echo.
+echo  [ERROR] MOSS not usable. Browser will NOT open.
+echo  Check model\moss_server.log for the Traceback.
+echo  Fix the problem, then run START.bat again.
+pause
+exit /b 1
 
 :moss_timeout
 echo  [WARN] MOSS not ready after 75s. Opening browser anyway.
